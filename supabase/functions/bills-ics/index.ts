@@ -1,7 +1,8 @@
 // bills-ics  ·  verify_jwt = FALSE (the feed token in the URL is the credential)
 // A personal, read-only iCalendar feed of the owner's bills, for Apple Calendar /
 // Google Calendar subscriptions: one all-day event per due date, an alarm `remind_days`
-// before (9 AM local), paid ones marked ✓ with no alarm. Reads the AP ledger tables
+// before (9 AM local), paid ones marked ✓ with no alarm. An autopay bill reads "autopay", not "due":
+// the alarm is a heads-up that money is about to leave, not a job to do (v63). Reads the AP ledger tables
 // (fm_bills / fm_bill_payments / fm_accounts) with the service role, scoped to the
 // user whose fm_prefs row holds this token. Calendar apps can't send auth headers,
 // so the token IS the credential — random, unguessable, read-only.
@@ -69,15 +70,17 @@ Deno.serve(async (req: Request) => {
         const remind = typeof bill.remind_days === "number" ? bill.remind_days : 2;
         let desc = "Bill payment reminder";
         if (acct) desc += " · pays from " + acct;
-        if (bill.autopay) desc += " · autopay";
+        const auto = !!bill.autopay;
+        if (auto) desc += " · autopay: it pays itself. Mark it Paid in AP once you see it went through";
         if (isPaid) desc += " · marked paid in AP";
         lines.push("BEGIN:VEVENT", "UID:" + bill.id + "-" + ds + "@ap-bills", "DTSTAMP:" + stamp, "DTSTART;VALUE=DATE:" + ds, "DTEND;VALUE=DATE:" + ds);
-        lines.push("SUMMARY:" + esc((isPaid ? "✓ " : "") + bill.name + " — " + money(bill.amount) + (isPaid ? " (paid)" : " due")));
+        lines.push("SUMMARY:" + esc((isPaid ? "✓ " : "") + bill.name + " — " + money(bill.amount) + (isPaid ? " (paid)" : auto ? " autopay" : " due")));
         lines.push("DESCRIPTION:" + esc(desc));
         if (!isPaid) {
           const hoursBefore = remind * 24 - 9;   // 9 AM local, `remind` days before
           lines.push("BEGIN:VALARM", "TRIGGER:" + (hoursBefore <= 0 ? "PT9H" : "-PT" + hoursBefore + "H"), "ACTION:DISPLAY");
-          lines.push("DESCRIPTION:" + esc(bill.name + " — " + money(bill.amount) + " due " + (remind === 0 ? "today" : remind === 1 ? "tomorrow" : "in " + remind + " days")), "END:VALARM");
+          const when = remind === 0 ? "today" : remind === 1 ? "tomorrow" : "in " + remind + " days";
+          lines.push("DESCRIPTION:" + esc(bill.name + " — " + money(bill.amount) + (auto ? " autopay " + when + (acct ? " from " + acct : "") + ". Make sure the money is there" : " due " + when)), "END:VALARM");
         }
         lines.push("END:VEVENT");
       }

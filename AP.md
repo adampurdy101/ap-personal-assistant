@@ -197,7 +197,7 @@ Needs `pip install playwright` and a Chrome binary (`CHROME=/path/to/chrome`).
 | `run_tests.py` | the main harness: load, month scroll, Done / Trash / Undo, Done log, quick add, moves across weekends and PTO, carry forward, Add panel, ? popover, edit form, drag, views, phone, bills, clock views, meetings, Day view (screenshots in `test/shots/`) |
 | `scroll_test.py` | live channel never loops · a redraw keeps the scroll place (inside and far outside the ±12-month window) · version stamps agree · no merge markers |
 | `panel_test.py` | the side panel: a task opens where it sits, SELECTED / OPEN tabs, scroll place kept, pinned title bar, bills, Done log, week list, phone · redraw only on change · hidden-window loading · midnight roll-over |
-| `misc_test.py` | quick-add word rules, To-do list, slip rule, big work view, alert pause + one-card nags + nag hours, the light check, autopay bills, card buttons, Empty trash, Assistant (send / error + Retry / queue / Undo last), voice (stubbed SpeechRecognition), navigation, accounts + bill edit, failures (load / save / offline / new version), typing guard, drag onto a day off, phone |
+| `misc_test.py` | quick-add word rules, To-do list, slip rule, big work view, alert pause + one-card nags + nag hours, the light check, autopay bills, the phone (To-do tab, today first, set times, day drop box, folded done items, alerts clear of the tabs), card buttons, Empty trash, Assistant (send / error + Retry / queue / Undo last), voice (stubbed SpeechRecognition), navigation, accounts + bill edit, failures (load / save / offline / new version), typing guard, drag onto a day off, phone |
 | `daysoff_test.py` | days off draw however far out they are |
 | `alerts_test.py` | sticky alerts |
 
@@ -226,6 +226,27 @@ makes the next read or write fail, `.reads` counts loads. `window.AP` exposes `d
   RLS applies) that returns row counts + newest `updated_at` per table. Tables are pulled only when the stamp moved. An idle window
   went from 7 requests every 30 s to 1. No function on the server = the full pull, as before. `fm_prefs` got an `updated_at` touch trigger.
 - **Assistant receipt** — see Brain v6.
+
+## Phone (v63, Dec 10 2026)
+The phone layout (`body.phone`: width ≤ 740 px, or a short touch screen) is one screen at a time behind a tab bar. v63 brings it level
+with the desktop changes of v60 – v62:
+- **Six tabs**: Week · To-do · Bills · Month · Add · Assistant. The **To-do tab** (`state.tab = "todo"`, drawn by `renderUnscheduledPanel`
+  with no Back button) is the drop box: type a thing, it waits with no day; each line has Today · Tomorrow · ▦ Day · ⏱ Time · → Home/Work ·
+  ✓ Done at thumb size. The tab's badge (`#tab-todo-n`) is the count, with `!` when something slipped back. `openUnscheduled()` goes to
+  the tab on a phone.
+- **Week opens on today.** Days of this week that are already behind fold into one "earlier this week" line (`state.pPast`); three or more
+  done items on a day fold into "✓ N done — show" (`state.pDone`, in the week card and in the day panel). A task with a set time shows it
+  on its line (`.pchip .tm`). A slipped To-do item is said once under NOW (`.pslip`).
+- **A drop box inside a day** (`dropBox(dISO)` in `renderDayPanel`, phone only, today or later): the phone has no top-bar quick add.
+- **Typing never zooms the page**: every box on the phone is 16 px or more (iOS zooms below that).
+- **Toasts** run the width of the screen above the tabs (they were pinned at 50% and wrapped three words to a line).
+- **Alerts in a phone-size window** are a short framed stack under the top bar (46% of the height at most, scrolls inside). It can not
+  cover the tab bar. The phone has no Alerts button, so on a phone the alerts stay off; a narrow desktop window is where this shows.
+- Add task: the no-day choice reads "No day → To-do". An empty Assistant screen says how it files things.
+- `bills-ics` (the bills calendar on the phone): an autopay bill's event reads "autopay", not "due", and its alarm is a heads-up
+  ("autopay tomorrow from <account>. Make sure the money is there").
+- Not on the phone: the big work view and drag and drop (both need a mouse), and alerts when no AP window is open (needs web push).
+The phone app is the same site added to the home screen: `sw.js` is network-first, so it picks up a new version the next time it is opened.
 
 ## Clock views (v54)
 - **Week** is an hour grid (6a–8p, opens on 7a, 56 px/h) with three ways to work it, picked with the `#wk-modes` buttons in the
@@ -300,5 +321,5 @@ makes the next read or write fail, `.reads` counts loads. `window.AP` exposes `d
 1. Calendar, panel, quick add + mic, Add task, brain, undo — done
 2. Scheduled runs (morning, end of day) — done
 3. Meetings on the calendar (Outlook feed direct, every 15 min) — done · days off — done
-4. Look v2 — done. Done/Trash/Undo + Done log — done (v46). Bills in AP, old bill calendar retired — done (v49). Days off by voice — done (v51). Day-off look — done (v53: gold square + round seal in month, week, date picker and phone views; past days keep the olive X; ap-brain source wording updated, not yet redeployed, so the deployed brain still says "hatched"). Refresh button — done (v52: top bar, reloads every table, reconnects the live channel, compares the server version with the one on screen and reloads if newer; stamp shows the last pull time). Clock views — done (v54: week hour grid with Tray / Task list / Auto-fit, day grid + list, task times, meeting Remove + Hidden meetings). Sticky alerts — done (v55: stay until Clear or Snooze 5 / 15 / 30, chime every 2 min). Days off with no end date — done (v56). Reconnect loop + scroll place — fixed (v57). Scroll bars redrawn — done (v58). Side panel opens tasks in place, redraw only on change, quick-add word rules, seed-free test suites — done (v59). To-do list, slip rule, big work view — done (v61). Alert pause, one card per kind, autopay bills, light check, Assistant receipt, brain v6 (times by voice included) — done (v62). Still to do: web push to the phone when no AP window is open; repeating tasks; a single menu for the top bar; dated tasks → Google Calendar alerts; Jobs tab with timeline bars; Gmail asks → unscheduled; hourly nudge; background tint options
+4. Look v2 — done. Done/Trash/Undo + Done log — done (v46). Bills in AP, old bill calendar retired — done (v49). Days off by voice — done (v51). Day-off look — done (v53: gold square + round seal in month, week, date picker and phone views; past days keep the olive X; ap-brain source wording updated, not yet redeployed, so the deployed brain still says "hatched"). Refresh button — done (v52: top bar, reloads every table, reconnects the live channel, compares the server version with the one on screen and reloads if newer; stamp shows the last pull time). Clock views — done (v54: week hour grid with Tray / Task list / Auto-fit, day grid + list, task times, meeting Remove + Hidden meetings). Sticky alerts — done (v55: stay until Clear or Snooze 5 / 15 / 30, chime every 2 min). Days off with no end date — done (v56). Reconnect loop + scroll place — fixed (v57). Scroll bars redrawn — done (v58). Side panel opens tasks in place, redraw only on change, quick-add word rules, seed-free test suites — done (v59). To-do list, slip rule, big work view — done (v61). Alert pause, one card per kind, autopay bills, light check, Assistant receipt, brain v6 (times by voice included) — done (v62). Phone brought level: To-do tab, today first, day drop box — done (v63). Still to do: web push to the phone when no AP window is open; repeating tasks; a single menu for the top bar; dated tasks → Google Calendar alerts; Jobs tab with timeline bars; Gmail asks → unscheduled; hourly nudge; background tint options
 5. Phone-first polish

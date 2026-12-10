@@ -738,7 +738,7 @@ body.mini-only #mini-root { display: block; }
 /* phone */
 @media (max-width: 740px), ((pointer: coarse) and (max-height: 520px)) {
   #bucket-seg button[data-bucket="bills"] { display: none; }   /* phone: the Bills tab at the bottom instead */
-  .tabs { grid-template-columns: repeat(5, 1fr); }
+  .tabs { grid-template-columns: repeat(6, 1fr); }
   .bq .huge { font-size: 48px; }
   .brow { font-size: 15px; padding: 8px 0; }
   .brow .tt small { font-size: 13px; }
@@ -1019,3 +1019,55 @@ body.mini-only #mini-root { display: block; }
 .item.bill.st-auto { border-style: dashed; border-left-style: solid; border-left-color: var(--olive-dash); }
 .sec.autoc .lab { background: #fff; border-bottom: 1.5px dashed var(--olive-dash); }
 .hl.bauto { border: 1.5px dashed var(--olive-dash); box-shadow: none; }
+
+/* ============================================================
+   v63 — the phone gets what the desktop got on Dec 10: a To-do tab, today first, set times on the day cards,
+   a drop box inside a day, and alerts that never sit on top of the tab bar.
+   ============================================================ */
+.brain-empty { margin: 2px 4px 10px; padding: 10px 12px; border: 1.5px dashed var(--olive-dash); border-radius: 8px; background: #fff; display: flex; flex-direction: column; gap: 3px; }
+.brain-empty b { font-size: 15px; }
+.brain-empty span { font-size: 13px; color: var(--ink-2); line-height: 1.4; }
+@media (max-width: 740px), ((pointer: coarse) and (max-height: 520px)) {
+  /* six tabs: Week · To-do · Bills · Month · Add · Assistant */
+  .tabs { padding-left: 3px; padding-right: 3px; }
+  .tabs button { position: relative; font-size: 10.5px; letter-spacing: .3px; min-width: 0; }
+  .tabs button span { white-space: nowrap; }
+  .tabs .tbadge { position: absolute; top: 1px; left: 50%; margin-left: 7px; min-width: 19px; height: 19px; padding: 0 4px; border: 1.5px solid var(--rule); border-radius: 10px; background: var(--olive); color: var(--ink);
+    font: 800 11px/16px "Inter", sans-serif; font-style: normal; letter-spacing: 0; text-align: center; }
+  .tabs .tbadge.slip { background: var(--red); color: #fff; }
+  .tabs .tbadge.hidden { display: none; }
+  /* iOS zooms the whole page when a box under 16 px gets the cursor */
+  body.phone input:not([type="checkbox"]):not([type="radio"]), body.phone select, body.phone textarea { font-size: 16px; }
+  /* To-do list: thumb-size buttons, readable titles */
+  .dropbox { height: 46px; margin: 8px 10px 10px; }
+  .dropbox .plus { font-size: 20px; }
+  .todo { margin: 0 10px 8px; padding: 9px 10px 10px; cursor: default; }
+  .todo .th .tt { font-size: 16px; }
+  .todo .th .bk, .todo .th .slip { font-size: 11px; padding: 4px 6px 3px; }
+  .todo .tb { gap: 7px; margin-top: 9px; }
+  .todo .tb .btn { padding: 9px 12px; min-height: 40px; }
+  .sec.ptodo .lab small { white-space: normal; }
+  /* week: today first */
+  .pearlier { display: grid; grid-template-columns: 1fr auto; gap: 1px 10px; align-items: center; text-align: left; width: 100%; border: 1.5px dashed #8a9a6a; border-radius: 9px; background: var(--olive); color: var(--ink); padding: 8px 12px; font: inherit; cursor: pointer; }
+  .pearlier b { font-size: 15px; }
+  .pearlier span { grid-column: 1; font-size: 13px; color: var(--ink-2); }
+  .pearlier i { grid-column: 2; grid-row: 1 / span 2; font-style: normal; font-family: var(--cond); font-weight: 700; font-size: 13px; letter-spacing: .5px; border: 1.5px solid var(--rule); border-radius: 5px; padding: 4px 8px; background: #fff; white-space: nowrap; }
+  .pearlier.open { border-style: solid; }
+  .pd-done { text-align: left; width: 100%; border: 1.5px dashed #777; border-radius: 6px; background: #fff; color: var(--ink-2); font: 600 14px/1.3 "Inter", sans-serif; padding: 8px 10px; cursor: pointer; }
+  .pchip .ttl .tm { display: inline-block; font-family: var(--cond); font-weight: 700; font-size: 14px; letter-spacing: .3px; border: 1.5px solid var(--rule); border-radius: 4px; padding: 0 6px; margin-right: 7px; background: var(--olive-2); color: var(--ink); vertical-align: 1px; }
+  .sec.pslip { border: 1.5px dashed var(--red); }
+  .sec.pslip .row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; padding: 8px 12px; }
+  .sec.pslip .row b { color: var(--maroon); }
+  .sec.pslip .row i { margin-left: auto; white-space: nowrap; }
+  .sec .pd-done { margin: 0 12px 8px; width: calc(100% - 24px); }
+  /* toast: the full width above the tabs (centered at 50% it could only use half the screen and stacked its words three to a line) */
+  .toast { left: 10px; right: 10px; transform: none; max-width: none; justify-content: space-between; padding: 9px 12px; line-height: 1.35; }
+  /* month: today's ring as thick as the desktop's */
+  .pm-cell.today { border: 4px solid var(--red); box-shadow: 0 0 0 1px var(--red); }
+  /* alerts: a short stack under the top bar that scrolls inside itself — it can never cover the tabs */
+  .apal-stack { top: calc(54px + env(safe-area-inset-top)); left: 8px; right: 8px; width: auto; max-height: 46dvh; gap: 6px; overscroll-behavior: contain;
+    background: var(--bar); border: 2px solid var(--rule); border-radius: 10px; padding: 6px; box-shadow: 0 5px 0 rgba(0,0,0,.28); }
+  .apal-card { border-width: 2px; border-left-width: 8px; padding: 8px 10px 9px; box-shadow: 3px 3px 0 rgba(0,0,0,.3); }
+  .apal-bar { padding: 5px 7px; }
+  .apal-bar .btn { padding: 7px 9px; font-size: 14px; }
+}

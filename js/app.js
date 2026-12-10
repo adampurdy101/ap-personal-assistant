@@ -1528,7 +1528,7 @@ function renderHiddenPanel(r) {
 // v59 — the panel never moves under him. A redraw of the SAME screen keeps the scroll place; a new screen starts
 // at its top; a task opened from the calendar is brought into view; a task opened in the panel expands right
 // where it sits (only a nudge if its buttons would fall below the edge).
-const railKey = () => [isPhone() ? "p" + state.tab + (state.pWeek || "") + (state.pMonth || "") : "d", state.panel || "", state.panel === "day" ? state.selected : "", billsMode() ? "bills" : state.bucket,
+const railKey = () => [isPhone() ? "p" + state.tab + (state.pWeek || "") + (state.pMonth || "") + (state.pPast ? "P" : "") + (state.pDone || []).join(",") : "d", state.panel || "", state.panel === "day" ? state.selected : "", billsMode() ? "bills" : state.bucket,
   state.view === "week" ? state.wkMode + state.wkRail : state.view, state.billEditId ?? ""].join("|");
 function keepRail(draw) {
   const rail = $("rail"), key = railKey(), same = key === keepRail._key, top = rail ? rail.scrollTop : 0;
@@ -1727,6 +1727,11 @@ function renderBrainPanel(r) {
     }
     box.append(b);
   });
+  if (!brain.log.length && !brain.busy && !voice.on) {
+    const h = el("div", "brain-empty");
+    h.append(el("b", "", "Tell me what's on your mind."), el("span", "", "No day said = it goes on your To-do list. Say a day or a time and I put it there. I show a receipt of every change."));
+    box.append(h);
+  }
   if (brain.busy) box.append(el("div", "hint", "Working on it…"));
   if (voice.on && (voice.key === "brain" || voice.key === "quick")) {
     const live = el("div", "bubble you live"); live.id = "live-bubble";
@@ -2090,6 +2095,9 @@ function renderPhone() {
     b.classList.toggle("on", on);
     b.setAttribute("aria-current", on ? "page" : "false");
   });
+  // v63: the To-do tab carries the count; "!" after it when something slipped back (shape + wording, not color alone)
+  const tn = $("tab-todo-n");
+  if (tn) { const un = unscheduled(), ns = un.filter(slipped).length; tn.textContent = un.length ? String(un.length) + (ns ? "!" : "") : ""; tn.classList.toggle("hidden", !un.length); tn.classList.toggle("slip", ns > 0); tn.title = ns ? `${un.length} waiting · ${ns} slipped` : `${un.length} waiting`; }
   keepRail(() => drawPhone($("rail-body")));
 }
 function drawPhone(r) {
@@ -2105,14 +2113,16 @@ function drawPhone(r) {
   if (state.panel === "brain") return renderBrainPanel(r);
   if (state.tab === "bills") return renderBillsPanel(r);
   if (state.tab === "month") return renderPhoneMonth(r);
+  if (state.tab === "todo") return renderUnscheduledPanel(r);   // v63: the To-do list is its own tab on the phone
   renderPhoneWeek(r);
 }
 function phoneTab(tab) {
   closeQuickFix();
   state.openId = null; state.editId = null;
+  if (tab === "todo") state.open = state.open.filter((k) => !String(k).startsWith("card:"));   // the list opens with every line shut
   if (tab === "add") { state.tab = "add"; state.panel = "add"; }
   else if (tab === "brain") { state.tab = "brain"; state.panel = "brain"; }
-  else { state.tab = tab; state.panel = null; state.billOpen = null; if (tab === "week") state.pWeek = null; if (tab === "month") state.pMonth = null; }
+  else { state.tab = tab; state.panel = null; state.billOpen = null; if (tab === "week") { state.pWeek = null; state.pPast = false; state.pDone = []; } if (tab === "month") state.pMonth = null; }
   render({ now: true });
 }
 // a task as one full-width line: mark · title · the one thing that matters (est. time / promise / drop-dead / status)
@@ -2120,7 +2130,10 @@ function phoneChip(t) {
   const c = el("div", `pchip p-${t.priority}` + (t.planned ? " planned" : "") + (isDone(t) ? " is-done" : "") + (t.bucket === "home" ? " bucket-home" : ""));
   c.append(el("span", "sym", isDone(t) ? "✓" : PRI[t.priority].mark));
   const body = el("div", "pt");
-  body.append(el("div", "ttl", t.title));
+  const ttl = el("div", "ttl"), tm = isDone(t) ? null : timedMin(t);
+  if (tm != null) { const b = el("b", "tm", fmtMin(tm)); b.title = "Set time"; ttl.append(b); }
+  ttl.append(el("span", "", t.title));
+  body.append(ttl);
   const bits = [];
   if (isDone(t)) bits.push("done " + whenShort(t.done_at));
   else {
@@ -2160,7 +2173,15 @@ function phoneDayCard(dISO, { showEmpty = true } = {}) {
     const inv = ms.filter((m) => !m.attending).length;
     if (inv) { const i = el("div", "pd-inv", `◌ ${inv} invited`); i.addEventListener("click", () => openDay(dISO)); body.append(i); }
   }
-  items.forEach((t) => body.append(phoneChip(t)));
+  // v63: what is still open first; three or more done items fold into one line so today is not a wall of crossed-out work
+  const open = items.filter((t) => !isDone(t)), done = items.filter(isDone), shown = (state.pDone || []).includes(dISO);
+  open.forEach((t) => body.append(phoneChip(t)));
+  if (done.length >= 3) {
+    const tg = el("button", "pd-done", shown ? `✓ ${done.length} done — hide ▴` : `✓ ${done.length} done — show ▾`); tg.type = "button";
+    tg.addEventListener("click", (e) => { e.stopPropagation(); state.pDone = shown ? (state.pDone || []).filter((x) => x !== dISO) : [...(state.pDone || []), dISO]; render({ now: true }); });
+    body.append(tg);
+    if (shown) done.forEach((t) => body.append(phoneChip(t)));
+  } else done.forEach((t) => body.append(phoneChip(t)));
   if (!items.length && !offs.length && showEmpty) body.append(el("div", "pd-empty", past ? "" : "nothing booked"));
   card.append(body);
   return card;
@@ -2198,9 +2219,29 @@ function renderPhoneWeek(r) {
     } else now.append(el("div", "pnx", tasksOn(today).length ? "Everything on today is done." : "Nothing on today."));
     if (showMeetings() && !offOn(today).length) now.append(el("div", "hint", L.over ? `!! ${fmtHrs(L.total)} on an 8 h day` : `${fmtHrs(L.total)} of 8 h booked`));
     r.append(now);
+    // v63: anything that slipped back to the To-do list is said once, right under NOW
+    const slip = unscheduled().filter(slipped);
+    if (slip.length) {
+      const s = el("div", "sec pslip"); const row = el("div", "row link");
+      row.append(el("b", "", `!! ${slip.length} slipped back to To-do`), el("i", "", "do it, date it or drop it →"));
+      row.title = slip.map((t) => t.title).join("\n");
+      row.addEventListener("click", () => phoneTab("todo")); s.append(row); r.append(s);
+    }
   }
   const list = el("div", "pweek");
-  for (let i = 0; i < 7; i++) list.append(phoneDayCard(iso(addDays(sun, i))));
+  const days = []; for (let i = 0; i < 7; i++) days.push(iso(addDays(sun, i)));
+  // v63: this week opens on TODAY. The days already behind fold into one line (tap to see them).
+  const behind = hasToday ? days.filter((d) => d < today) : [];
+  if (behind.length) {
+    const nDone = behind.reduce((a, d) => a + tasksOn(d).filter(isDone).length, 0), nOpen = behind.reduce((a, d) => a + openOn(d).length, 0);
+    const dw = (d) => fromISO(d).toLocaleDateString("en-US", { weekday: "short" });
+    const tg = el("button", "pearlier" + (state.pPast ? " open" : "")); tg.type = "button";
+    tg.append(el("b", "", behind.length === 1 ? `${dw(behind[0])} · earlier this week` : `${dw(behind[0])} – ${dw(behind[behind.length - 1])} · earlier this week`),
+      el("span", "", (nDone ? `✓ ${nDone} done` : "nothing marked done") + (nOpen ? ` · ${nOpen} still open` : "")), el("i", "", state.pPast ? "hide ▴" : "show ▾"));
+    tg.addEventListener("click", () => { state.pPast = !state.pPast; render({ now: true }); });
+    list.append(tg);
+  }
+  days.forEach((d) => { if (d >= today || !hasToday || state.pPast) list.append(phoneDayCard(d)); });
   r.append(list);
   // promises you owe this week + inbox count, short
   const un = unscheduled();
@@ -2210,7 +2251,7 @@ function renderPhoneWeek(r) {
   if (undoStack.length) { const u = el("div", "row undo"); const b = el("button", "btn sm", "↶ Undo"); b.addEventListener("click", undoLast); u.append(b, el("span", "ulab", undoStack[undoStack.length - 1].label)); foot.append(u); }
   const out = el("div", "row"); const lo = el("button", "btn ghost sm", "Sign out"); lo.addEventListener("click", () => $("logout-btn").click()); out.append(lo, el("i", "", document.querySelector(".ver")?.textContent || "")); foot.append(out);
   r.append(foot);
-  if (hasToday && !state.pWeek && keepRail.fresh) requestAnimationFrame(() => { const t = r.querySelector(".pday.today"); if (t && t.getBoundingClientRect().top > window.innerHeight * 0.7) t.scrollIntoView({ block: "start" }); });
+  if (hasToday && !state.pWeek && !state.pPast && keepRail.fresh) requestAnimationFrame(() => { const t = r.querySelector(".pday.today"); if (t && t.getBoundingClientRect().top > window.innerHeight * 0.7) t.scrollIntoView({ block: "start" }); });
 }
 function renderPhoneMonth(r) {
   const today = todayISO();
@@ -2308,9 +2349,18 @@ function renderDayPanel(r) {
     }
   }
   const nDone = items.filter(isDone).length;
-  const sT = card(r, "Tasks", { sub: nDone ? `${items.length - nDone} open · ${nDone} done — click one to open it right here` : "click one to open it right here", zoom: { kind: "tasks", date: d } });
-  if (!items.length) sT.append(el("div", "empty", "Nothing here yet. Quick add puts new things on this day."));
-  items.forEach((t) => sT.append(itemCard(t)));
+  const tapWord = isPhone() ? "tap" : "click";
+  const sT = card(r, "Tasks", { sub: nDone ? `${items.length - nDone} open · ${nDone} done — ${tapWord} one to open it right here` : `${tapWord} one to open it right here`, zoom: { kind: "tasks", date: d } });
+  if (isPhone() && d >= todayISO()) sT.append(dropBox(d));
+  if (!items.length) sT.append(el("div", "empty", isPhone() ? "Nothing here yet. Type one in the box above." : "Nothing here yet. Quick add puts new things on this day."));
+  // v63, phone: what is open first; three or more done fold into one line (a done card he has open stays out)
+  const foldDone = isPhone() && nDone >= 3, dKey = "day:" + d, dShown = (state.pDone || []).includes(dKey);
+  items.filter((t) => !foldDone || !isDone(t) || dShown || state.open.some((k) => keyTask(k) === t.id)).forEach((t) => sT.append(itemCard(t)));
+  if (foldDone) {
+    const tg = el("button", "pd-done", dShown ? `✓ ${nDone} done — hide ▴` : `✓ ${nDone} done — show ▾`); tg.type = "button";
+    tg.addEventListener("click", () => { state.pDone = dShown ? (state.pDone || []).filter((x) => x !== dKey) : [...(state.pDone || []), dKey]; render({ now: true }); });
+    sT.append(tg);
+  }
   // coming up (next 5 days)
   const soon = [];
   for (let i = 1; i <= 5; i++) { const dd = iso(addDays(fromISO(d), i)); openOn(dd).forEach((t) => soon.push(t)); }
@@ -2321,9 +2371,9 @@ function renderDayPanel(r) {
 }
 
 function renderUnscheduledPanel(r) {
-  const items = unscheduled();
-  panelHeader(r, "To-do list", "no day yet");
-  const sT = card(r, `To-do · ${items.length}`, { sub: "tap a button or drag it onto a day", zoom: { kind: "todo" } });
+  const items = unscheduled(), nSlip = items.filter(slipped).length;
+  if (!(isPhone() && state.tab === "todo" && state.panel !== "unscheduled")) panelHeader(r, "To-do list", "no day yet");
+  const sT = card(r, `To-do · ${items.length}`, { sub: !isPhone() ? "tap a button or drag it onto a day" : nSlip ? `!! ${nSlip} slipped — do it, date it or drop it` : "no day yet — tap a button to give it one", zoom: { kind: "todo" }, cls: isPhone() ? "ptodo" : "" });
   sT.append(dropBox(null));
   todoList(sT, { key: "card" });
 }
@@ -2371,7 +2421,7 @@ function renderAddPanel(r) {
   const pickD = el("button", "o date" + (custom ? " on" : ""), custom ? `▦ ${fmtShort(k.date)}` : "▦ Pick a date…"); pickD.type = "button"; pickD.title = "Opens a calendar — click any day";
   pickD.addEventListener("click", (e) => { e.stopPropagation(); openDatePop(pickD, k.date, (d) => { k.date = d; render({ now: true }); }); });
   days.append(pickD);
-  opt(days, "No date", !k.date, () => { k.date = null; }, "Goes to your To-do list; give it a day later");
+  opt(days, "No day → To-do", !k.date, () => { k.date = null; }, "Goes to your To-do list; give it a day later");
   sD.append(days);
 
   // PRIORITY
@@ -2578,7 +2628,13 @@ function openDay(dateISO, taskId = null) {
   state.panelJump = taskId != null ? "jump" : false;   // a task clicked on the calendar is brought into view in the panel, expanded where it sits
   render({ now: true });
 }
-function openUnscheduled(taskId = null) { state.big = null; if (billsMode() && !isPhone()) { state.bucket = "both"; localStorage.setItem("fm.bucket", "both"); } state.panel = "unscheduled"; state.openId = taskId; state.editId = null; state.panelJump = taskId != null ? "jump" : false; render({ now: true }); }
+function openUnscheduled(taskId = null) {
+  if (isPhone()) {   // v63: on the phone the list is a tab; a task asked for by name opens in place
+    state.big = null; phoneTab("todo");
+    if (taskId != null) { state.open = [...state.open, "card:" + taskId]; state.panelJump = "jump"; render({ now: true }); }
+    return;
+  }
+  state.big = null; if (billsMode() && !isPhone()) { state.bucket = "both"; localStorage.setItem("fm.bucket", "both"); } state.panel = "unscheduled"; state.openId = taskId; state.editId = null; state.panelJump = taskId != null ? "jump" : false; render({ now: true }); }
 function openAdd() { state.panel = "add"; state.openId = null; state.editId = null; render({ now: true }); }
 function closePanel() { state.panel = null; state.openId = null; state.billOpenAt = []; state.editId = null; state.billOpen = null; state.billDraft = null; state.billEditId = null; if (state.tab === "add" || state.tab === "brain") state.tab = "week"; render({ now: true }); }
 function openBillDay(dateISO, billId = null) {
@@ -2653,7 +2709,8 @@ async function quickAdd(text, { date = undefined, stay = false } = {}) {
 // a drop box: type a thing, Enter. dISO = the day it lands on; null = the To-do list.
 function dropBox(dISO = null) {
   const f = el("form", "dropbox"); f.autocomplete = "off";
-  const i = el("input"); i.type = "text"; i.placeholder = dISO ? `Add to ${fmtShort(dISO)} — type it, press Enter` : "Drop a to-do here — type it, press Enter";
+  const i = el("input"); i.type = "text"; i.enterKeyHint = "done";
+  i.placeholder = isPhone() ? (dISO ? `Add to ${fmtShort(dISO).split(",")[0]} — type it, tap done` : "Drop a to-do here — type it, tap done") : dISO ? `Add to ${fmtShort(dISO)} — type it, press Enter` : "Drop a to-do here — type it, press Enter";
   i.setAttribute("aria-label", i.placeholder);
   f.append(el("span", "plus", "+"), i);
   f.addEventListener("submit", async (e) => { e.preventDefault(); const v = i.value.trim(); if (!v) return; i.value = ""; await quickAdd(v, { date: dISO, stay: true }); });

@@ -514,6 +514,82 @@ def main():
         t.eq(fake(page, "tables.fm_bill_payments.length"), n0 + 1, "phone Bills: Paid ✓ saves")
         t.eq(errors, [], f"no page errors: {errors}")
         page.context.close()
+
+        # ---------- L. phone, v63: To-do tab · today first · set times on the cards · a drop box in the day · alerts stay off the tabs ----------
+        t.name = "phone-v63"
+        w = world()
+        w["tasks"] += [task(931, "Walk the level 3 layout", "2026-11-17", start_at="2026-11-17T13:00:00-08:00"),
+                       task(932, "No day yet, work", None), task(933, "Slipped home errand", None, bucket="home", carried=3, carried_from="2026-11-10"),
+                       task(934, "Done one", "2026-11-17", status="done", done_at="2026-11-17T16:10:00+00:00"), task(935, "Done two", "2026-11-17", status="done", done_at="2026-11-17T16:20:00+00:00"),
+                       task(936, "Done three", "2026-11-17", status="done", done_at="2026-11-17T16:30:00+00:00")]
+        page, errors = site.open(w, now=NOW, viewport=(390, 844), mobile=True)
+        waiting = lambda: [r for r in tasks(page) if not r["scheduled_date"] and r["status"] != "done" and not r["deleted_at"]]
+        t.eq(page.locator("#tabs button").count(), 6, "six tabs on the phone")
+        t.eq(page.evaluate("[...document.querySelectorAll('#tabs button')].filter(b => b.querySelector('span').scrollWidth > b.clientWidth).length"), 0, "every tab label fits its button at 390 px")
+        n_wait = len(waiting())
+        t.eq(page.locator("#tab-todo-n").inner_text(), f"{n_wait}!", "the To-do tab carries the count, with ! because one slipped back")
+        # the week opens on today
+        t.eq(page.locator(".pearlier").count(), 1, "Tuesday: Sunday and Monday fold into one 'earlier this week' line")
+        t.eq(page.locator(".pday.past").count(), 0, "so no past-day card sits above today")
+        first_card = page.locator(".pweek .pday").first
+        t.ok("today" in first_card.get_attribute("class"), "today is the first day card")
+        t.eq(page.locator(".pday.today .pchip .tm").inner_text(), "1p", "a task with a set time shows the time on its line")
+        t.ok("3 done" in page.locator(".pday.today .pd-done").inner_text() and page.locator(".pday.today .pchip.is-done").count() == 0, "three done items fold into one line")
+        page.locator(".pday.today .pd-done").click(); page.wait_for_timeout(400)
+        t.eq(page.locator(".pday.today .pchip.is-done").count(), 3, "a tap shows them")
+        page.locator(".pearlier").click(); page.wait_for_timeout(400)
+        t.eq(page.locator(".pday.past").count(), 2, "a tap on the line shows the earlier days")
+        # the slipped notice goes to the To-do tab
+        t.ok("slipped" in page.locator("#rail-body .pslip").inner_text(), "a slipped item is said once under NOW")
+        page.locator("#rail-body .pslip .row").click(); page.wait_for_timeout(500)
+        t.eq(page.locator("#tabs button.on").get_attribute("data-tab"), "todo", "and a tap on it opens the To-do tab")
+        t.eq(page.locator("#rail-body .close").count(), 0, "the To-do tab is a screen of its own (no Back)")
+        t.eq(page.locator("#rail-body .todo").count(), n_wait, "every waiting item is listed")
+        t.ok(page.locator("#rail-body .todo.slipped .slip").inner_text().startswith("SLIPPED"), "the slipped one is marked")
+        fs = page.evaluate("parseFloat(getComputedStyle(document.querySelector('#rail-body .dropbox input')).fontSize)")
+        t.ok(fs >= 16, f"the drop box types at 16 px or more, so the iPhone does not zoom the page ({fs})")
+        hb = page.evaluate("Math.min(...[...document.querySelectorAll('#rail-body .todo .tb .btn')].map(b => b.getBoundingClientRect().height))")
+        t.ok(hb >= 40, f"its buttons are thumb size ({hb:.0f} px)")
+        page.fill("#rail-body .dropbox input", "Typed on the phone"); page.keyboard.press("Enter"); page.wait_for_timeout(700)
+        got = [r for r in tasks(page) if r["title"] == "Typed on the phone"]
+        t.ok(len(got) == 1 and got[0]["scheduled_date"] is None, f"the drop box files it with no day: {got}")
+        t.eq(page.locator("#tab-todo-n").inner_text(), f"{n_wait + 1}!", "the count on the tab goes up")
+        tb = page.locator("#toast").bounding_box(); tabs_box = page.locator("#tabs").bounding_box()
+        t.ok(tb and tb["width"] >= 300 and tb["y"] + tb["height"] <= tabs_box["y"], f"the toast runs the width of the screen, above the tabs: {tb}")
+        page.locator("#rail-body .todo", has_text="Typed on the phone").locator("button", has_text="Today").click(); page.wait_for_timeout(700)
+        t.eq([r for r in tasks(page) if r["title"] == "Typed on the phone"][0]["scheduled_date"], "2026-11-17", "Today puts it on today")
+        box = page.locator(".pop")
+        page.locator("#rail-body .todo", has_text="No day yet, work").locator("button", has_text="▦ Day").click(); page.wait_for_timeout(500)
+        bb = box.first.bounding_box()
+        t.ok(bb and bb["x"] >= 0 and bb["x"] + bb["width"] <= 390, f"the day picker fits the phone screen: {bb}")
+        page.mouse.click(8, 120); page.wait_for_timeout(300)
+        # a drop box inside a day
+        page.click("#tabs button[data-tab='week']"); page.wait_for_timeout(500)
+        page.locator(".pday.today .pd-head").click(); page.wait_for_timeout(600)
+        page.fill("#rail-body .dropbox input", "Added from inside the day"); page.keyboard.press("Enter"); page.wait_for_timeout(700)
+        got = [r for r in tasks(page) if r["title"] == "Added from inside the day"]
+        t.ok(len(got) == 1 and got[0]["scheduled_date"] == "2026-11-17" and page.evaluate("window.AP.panel") == "day", f"a day's own drop box adds to that day and stays there: {got}")
+        t.ok("done" in page.locator("#rail-body .pd-done").inner_text(), "the day's done items are folded there too")
+        page.locator("#rail-body .close").click(); page.wait_for_timeout(400)
+        page.click("#tabs button[data-tab='add']"); page.wait_for_timeout(400)
+        t.eq(page.locator("#rail-body .picks .o", has_text="No day → To-do").count(), 1, "Add task names the no-day choice for what it is")
+        page.click("#tabs button[data-tab='brain']"); page.wait_for_timeout(400)
+        t.ok("To-do list" in page.locator("#rail-body .brain-empty").inner_text(), "an empty Assistant screen says how it files things")
+        t.eq(errors, [], f"no page errors: {errors}")
+        page.context.close()
+        # alerts on a phone-size window: a short framed stack under the top bar, never on top of the tabs
+        w = world()
+        w["tasks"] += [task(941, "Nag one", "2026-11-17", nag_hours=2), task(942, "Nag two", "2026-11-17", nag_hours=2)]
+        page, errors = site.open(w, now=NOW, viewport=(375, 667), mobile=True, storage={"fm.alerts": "on"},
+                                 init="Object.defineProperty(Notification, 'permission', { get: () => 'granted' }); (() => { const P = ServiceWorkerRegistration.prototype; P.showNotification = () => Promise.resolve(); P.getNotifications = () => Promise.resolve([]); })();")
+        page.clock.run_for(6000); page.wait_for_timeout(500)
+        st, tabs_box = page.locator("#alert-stack").bounding_box(), page.locator("#tabs").bounding_box()
+        t.ok(page.locator("#alert-stack .apal-card").count() >= 2, f"alerts are up: {page.locator('#alert-stack .apal-title').all_inner_texts()}")
+        t.ok(st and st["y"] + st["height"] < tabs_box["y"] - 100, f"the alert stack ends well above the tab bar ({st['y'] + st['height']:.0f} vs {tabs_box['y']:.0f})")
+        page.click("#tabs button[data-tab='todo']", timeout=4000); page.wait_for_timeout(400)
+        t.eq(page.locator("#tabs button.on").get_attribute("data-tab"), "todo", "and a tab still takes a tap while alerts are showing")
+        t.eq(errors, [], f"no page errors: {errors}")
+        page.context.close()
     return t.done()
 
 if __name__ == "__main__":
