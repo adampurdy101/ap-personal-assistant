@@ -1528,7 +1528,7 @@ function renderHiddenPanel(r) {
 // v59 — the panel never moves under him. A redraw of the SAME screen keeps the scroll place; a new screen starts
 // at its top; a task opened from the calendar is brought into view; a task opened in the panel expands right
 // where it sits (only a nudge if its buttons would fall below the edge).
-const railKey = () => [isPhone() ? "p" + state.tab + (state.pWeek || "") + (state.pMonth || "") + (state.pPast ? "P" : "") + (state.pDone || []).join(",") : "d", state.panel || "", state.panel === "day" ? state.selected : "", billsMode() ? "bills" : state.bucket,
+const railKey = () => [isPhone() ? "p" + state.tab + (state.pWeek || "") + (state.pMonth || "") : "d", state.panel || "", state.panel === "day" ? state.selected : "", billsMode() ? "bills" : state.bucket,
   state.view === "week" ? state.wkMode + state.wkRail : state.view, state.billEditId ?? ""].join("|");
 function keepRail(draw) {
   const rail = $("rail"), key = railKey(), same = key === keepRail._key, top = rail ? rail.scrollTop : 0;

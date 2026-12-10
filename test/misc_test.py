@@ -535,8 +535,12 @@ def main():
         t.ok("today" in first_card.get_attribute("class"), "today is the first day card")
         t.eq(page.locator(".pday.today .pchip .tm").inner_text(), "1p", "a task with a set time shows the time on its line")
         t.ok("3 done" in page.locator(".pday.today .pd-done").inner_text() and page.locator(".pday.today .pchip.is-done").count() == 0, "three done items fold into one line")
+        page.evaluate("document.getElementById('rail').scrollTop = 140"); page.wait_for_timeout(150)
+        y0 = page.locator(".pday.today .pd-done").bounding_box()["y"]
         page.locator(".pday.today .pd-done").click(); page.wait_for_timeout(400)
         t.eq(page.locator(".pday.today .pchip.is-done").count(), 3, "a tap shows them")
+        y1 = page.locator(".pday.today .pd-done").bounding_box()["y"]
+        t.ok(abs(y1 - y0) < 3 and page.evaluate("document.getElementById('rail').scrollTop") >= 130, f"and the screen holds still when they open (the line stays put: {y0:.0f} → {y1:.0f})")
         page.locator(".pearlier").click(); page.wait_for_timeout(400)
         t.eq(page.locator(".pday.past").count(), 2, "a tap on the line shows the earlier days")
         # the slipped notice goes to the To-do tab
