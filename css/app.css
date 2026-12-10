@@ -476,7 +476,7 @@ body.mini-only #mini-root { display: block; }
   .topbar { padding: 6px 12px; padding-top: calc(6px + env(safe-area-inset-top)); gap: 8px; flex-wrap: nowrap; }
   .plate { padding: 4px 8px; margin: 0; gap: 7px; }
   .plate b { font-size: 12px; letter-spacing: .3px; }
-  #quick-add, #tell-btn, #add-btn, #full-btn, #alerts-btn, #install-btn, #logout-btn, #view-seg, .ver, #mini-btn { display: none !important; }
+  #quick-add, #tell-btn, #add-btn, #todo-btn, #full-btn, #alerts-btn, #install-btn, #logout-btn, #view-seg, .ver, #mini-btn { display: none !important; }
   #bucket-seg { margin-left: auto; }
   #bucket-seg button { padding: 8px 12px; font-size: 14px; }
   #refresh-btn { padding: 8px 9px; }
@@ -931,3 +931,73 @@ body.mini-only #mini-root { display: block; }
 .apal-zzt { font-size: 13px; font-weight: 600; }
 .apal-zz .btn { font-size: 12px; padding: 3px 8px; flex: none; }
 @media (max-width: 720px) { .apal-stack { top: calc(8px + env(safe-area-inset-top)); right: 8px; width: calc(100vw - 16px); } }
+
+/* ---------- To-do list (v61): things with no day yet — a button or a drag puts one on the calendar ---------- */
+#todo-btn { font-weight: 800; }
+#todo-btn .tn { display: inline-block; min-width: 22px; margin-left: 8px; padding: 1px 7px; border: 1.5px solid var(--rule); border-radius: 10px; background: var(--olive); font-size: 12px; font-weight: 800; text-align: center; }
+#todo-btn.slip .tn { background: var(--red); color: #fff; }
+#todo-btn.on { background: var(--olive); }
+@keyframes todobump { 0% { transform: scale(1); } 45% { transform: scale(1.14); } 100% { transform: scale(1); } }
+#todo-btn.bump { animation: todobump .45s ease 1; }
+.todo { border: 1px solid var(--rule); border-left: 5px solid var(--blue); border-radius: 6px; background: #fff; margin: 0 12px 6px; padding: 7px 9px 8px; box-shadow: var(--shadow); cursor: grab; }
+.todo.p-urgent { border-left-color: var(--red); }
+.todo.p-high { border-left-color: #b8893f; }
+.todo.p-low { border-left-color: #777; }
+.todo.slipped { border-style: dashed; border-left-style: solid; border-left-color: var(--red); }
+.todo .th { display: flex; align-items: baseline; gap: 7px; cursor: pointer; }
+.todo .th .sym { font-weight: 800; width: 15px; flex: none; text-align: center; }
+.todo .th .sym.u { color: var(--red); }
+.todo .th .tt { font-weight: 600; font-size: 14px; line-height: 1.3; flex: 1; min-width: 0; }
+.todo .th .bk { font: 700 10px/1 var(--cond); letter-spacing: 1px; text-transform: uppercase; border: 1px solid var(--rule); border-radius: 3px; padding: 3px 5px 2px; flex: none; background: var(--olive); }
+.todo .th .slip { font: 700 10px/1 var(--cond); letter-spacing: 1px; background: var(--red); color: #fff; border: 1px solid var(--rule); border-radius: 3px; padding: 3px 6px 2px; flex: none; }
+.todo .tb { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.todo .tb .btn { padding: 4px 8px; }
+.sec .row .when:empty { display: none; }
+.dropbox { display: flex; align-items: center; gap: 6px; margin: 4px 12px 8px; border: 1.5px dashed var(--rule); border-radius: 6px; padding: 0 9px; background: #fff; height: 36px; }
+.dropbox .plus { font-weight: 800; font-size: 17px; line-height: 1; }
+.dropbox input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 14px; padding: 6px 2px; }
+.dropbox:focus-within { border-style: solid; box-shadow: 0 0 0 2px var(--olive-2); }
+
+/* ---------- big work view (v61): a panel card blown up in the middle of the screen ---------- */
+.sec .lab.zoom { cursor: zoom-in; }
+.sec .lab.zoom::after { content: "\2922"; margin-left: auto; font: 700 14px/1 "Inter", sans-serif; letter-spacing: 0; border: 1.5px solid var(--rule); border-radius: 4px; padding: 2px 5px 3px; background: #fff; color: var(--ink); }
+.sec .lab.zoom:hover { background: var(--olive-2); }
+.sec.focus .lab.zoom:hover { background: var(--red); }
+.big { position: fixed; inset: 0; z-index: 55; background: rgba(205, 212, 180, .66); display: flex; align-items: center; justify-content: center; }
+.big.hidden { display: none; }
+.bigbox { width: clamp(900px, 67vw, 1560px); max-width: calc(100vw - 40px); height: min(88vh, 1100px); background: #fff; border: 4px solid var(--rule); border-radius: 14px; box-shadow: 8px 8px 0 rgba(0,0,0,.3); display: flex; flex-direction: column; overflow: hidden; }
+.bighead { display: flex; align-items: baseline; gap: 16px; padding: 13px 18px 11px 20px; background: var(--olive); border-bottom: 3px solid var(--rule); flex: none; }
+.bigttl { font: 700 34px/1 var(--cond); letter-spacing: 1.6px; text-transform: uppercase; }
+.bigsub { font-size: 17px; font-weight: 600; color: var(--ink-2); }
+.bighead .close { margin-left: auto; align-self: center; font-size: 16px; font-weight: 800; padding: 8px 18px; border: 2px solid var(--red); }
+.bigbody { flex: 1; min-height: 0; overflow: auto; padding: 12px 8px 16px; }
+.bigbody.clock { display: flex; flex-direction: column; overflow: hidden; padding: 0 0 6px; }
+.bigbody .sec { margin: 6px 10px 12px; }
+.bigbody .sec .lab { font-size: 21px; padding: 8px 14px 7px; }
+.bigbody .sec .lab small { font-size: 14px; }
+.bigbody .sec .row { font-size: 16px; padding: 7px 0; margin: 0 14px; }
+.bigbody .sec .row i, .bigbody .sec .row .when { font-size: 14px; }
+.bigbody .sec .status { font-size: 19px; margin: 2px 14px; }
+.bigbody .sec .empty, .bigbody .hint { font-size: 15px; }
+.bigbody .item { padding: 11px 13px 12px; margin: 0 14px 9px; }
+.bigbody .item .head .title { font-size: 17px; }
+.bigbody .item .detail { font-size: 15px; }
+.bigbody .btn.sm { font-size: 14px; padding: 6px 11px; }
+.bigbody .status-pill, .bigbody .item .head .chip { font-size: 13px; }
+.bigbody .todo { margin: 0 14px 9px; padding: 10px 12px 11px; }
+.bigbody .todo .th .tt { font-size: 17px; }
+.bigbody .todo .th .bk, .bigbody .todo .th .slip { font-size: 12px; }
+.bigbody .todo .tb { gap: 7px; margin-top: 9px; }
+.bigbody .dropbox { margin: 6px 14px 10px; height: 44px; }
+.bigbody .dropbox input { font-size: 16px; }
+.bigbody .load { font-size: 15px; margin: 2px 14px 8px; }
+.bigbody .mtg.card { font-size: 16px; }
+.bigbody .brow { font-size: 16px; }
+.bigcols { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 0; align-items: start; }
+.bigcols.even { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.biggrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 10px; padding: 2px 14px 4px; }
+.biggrid .item { margin: 0; }
+.biggrid .item .actions.r4 { grid-template-columns: repeat(2, 1fr); }
+.bigbox.k-status .bigbody > .sec:first-child > .lab { display: none; }
+.bigbox.k-status .bigbody > .sec:first-child { padding-top: 8px; }
+.bigbody .todo .tb .btn { padding: 6px 9px; }

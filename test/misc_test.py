@@ -7,7 +7,7 @@
   E Assistant: send, error + Retry, queue, Undo last                     K phone: Add, Assistant, month, bills
   F voice: mic → Assistant, mic → Add list, silence sends, no mic"""
 import json, sys
-from _kit import Site, Checks, fake, row, shot
+from _kit import Site, Checks, fake, row, shot, task
 from synth_seed import make_seed
 
 NOW = "2026-11-17T09:00:00-08:00"
@@ -65,7 +65,13 @@ def main():
         t.eq(page.evaluate("document.activeElement.id"), "quick-input", "the / key puts the cursor in Quick add")
         page.keyboard.type("Order 5/8 drywall"); page.keyboard.press("Enter"); page.wait_for_timeout(700)
         new = [r for r in tasks(page) if r["title"] == "Order 5/8 drywall"]
-        t.ok(len(new) == 1 and new[0]["scheduled_date"] == "2026-11-17" and new[0]["bucket"] == "work", f"typed in the box: filed on today with the size left in the title: {new}")
+        t.ok(len(new) == 1 and new[0]["scheduled_date"] is None and new[0]["bucket"] == "work", f"typed in the box with no day: it lands in the To-do list, the size left in the title: {new}")
+        t.ok("To-do list" in toast(page), f"the toast says where it went: {toast(page)!r}")
+        t.eq(page.locator("#todo-btn .tn").inner_text(), "3", "the To-do button counts it")
+        t.eq(page.locator("#rail-body form.form").count(), 0, "and nothing opens over what he was doing")
+        page.fill("#quick-input", "Order 5/8 drywall fri"); page.keyboard.press("Enter"); page.wait_for_timeout(700)
+        new = [r for r in tasks(page) if r["title"] == "Order 5/8 drywall" and r["scheduled_date"]]
+        t.ok(len(new) == 1 and new[0]["scheduled_date"] == "2026-11-20", f"with a day typed it goes on that day: {new}")
         t.eq(page.locator("#rail-body .item.picked form.form").count(), 1, "it opens in edit mode, framed, in the day's list")
         page.locator("#rail-body form.form button", has_text="Cancel").click(); page.wait_for_timeout(400)
         page.fill("#quick-input", "tomorrow"); page.keyboard.press("Enter"); page.wait_for_timeout(500)
@@ -73,28 +79,75 @@ def main():
         t.eq(errors, [], f"no page errors: {errors}")
         page.context.close()
 
-        # ---------- B. Inbox ----------
-        t.name = "inbox"
+        # ---------- B. To-do list (the old Inbox) ----------
+        t.name = "todo"
         page, errors = site.open(world(), now=NOW)
-        inbox = page.locator("#rail-body .row.link", has_text="Inbox")
-        t.ok("2 unscheduled" in inbox.inner_text(), f"Status card counts the inbox: {inbox.inner_text()!r}")
-        inbox.click(); page.wait_for_timeout(500)
-        t.ok("inbox" in page.locator("#rail-body .sec.head .lab").inner_text().lower(), "the Inbox panel opens")
-        t.eq(page.locator("#rail-body .item[data-id]").count(), 2, "with both unscheduled tasks")
-        page.locator("#rail-body .item[data-id='127'] .head").click(); page.wait_for_timeout(500)
-        page.locator("#rail-body .item[data-id='127'] button", has_text="Pick a day").click(); page.wait_for_timeout(400)
+        inbox = page.locator("#rail-body .row.link", has_text="To-do:")
+        t.ok("2 waiting" in inbox.inner_text(), f"Status card counts the To-do list: {inbox.inner_text()!r}")
+        t.eq(page.locator("#todo-btn .tn").inner_text(), "2", "so does the To-do button in the top bar")
+        t.ok("To-do · 2" in page.locator("#rail-body .sec .lab", has_text="To-do").first.inner_text().replace("\n", " ") or "TO-DO · 2" in page.locator("#rail-body .sec .lab", has_text="To-do").first.inner_text().upper(), "and the To-do card under Next up")
+        page.click("#todo-btn"); page.wait_for_timeout(500)
+        t.ok("to-do" in page.locator("#rail-body .sec.head .lab").inner_text().lower(), "the To-do panel opens from the top bar")
+        t.eq(page.locator("#rail-body .todo[data-id]").count(), 2, "with both unscheduled tasks, buttons out")
+        page.locator("#rail-body .todo[data-id='127'] button", has_text="▦ Day").click(); page.wait_for_timeout(400)
         t.eq(page.locator(".datepop .dp-day.off").count() >= 8, True, "the date picker marks the days off")
         page.locator(".datepop .dp-day", has_text="17").first.click(); page.wait_for_timeout(600)
-        t.eq(row(page, "fm_tasks", 127)["scheduled_date"], "2026-11-17", "Pick a day gives it a day")
-        t.eq(page.locator("#rail-body .item[data-id]").count(), 1, "and it leaves the Inbox")
-        page.locator("#rail-body .item[data-id='128'] .head").click(); page.wait_for_timeout(400)
+        t.eq(row(page, "fm_tasks", 127)["scheduled_date"], "2026-11-17", "▦ Day gives it a day")
+        t.eq(page.locator("#rail-body .todo[data-id]").count(), 1, "and it leaves the To-do list")
+        page.fill("#rail-body .dropbox input", "Call the yard about scissor lifts"); page.keyboard.press("Enter"); page.wait_for_timeout(600)
+        drop = [r for r in tasks(page) if r["title"] == "Call the yard about scissor lifts"]
+        t.ok(len(drop) == 1 and drop[0]["scheduled_date"] is None, f"the drop box adds one with no day: {drop}")
+        t.eq(page.evaluate("document.activeElement && document.activeElement.closest('.dropbox') ? 1 : 0"), 1, "and the cursor is back in the drop box for the next one")
+        did = drop[0]["id"]
+        page.locator(f"#rail-body .todo[data-id='{did}'] button", has_text="→ Home").click(); page.wait_for_timeout(500)
+        t.eq(row(page, "fm_tasks", did)["bucket"], "home", "→ Home switches the calendar")
+        page.locator(f"#rail-body .todo[data-id='{did}'] button", has_text="Tomorrow").click(); page.wait_for_timeout(500)
+        t.eq(row(page, "fm_tasks", did)["scheduled_date"], "2026-11-18", "Tomorrow puts it on tomorrow")
+        page.locator("#rail-body .todo[data-id='128'] .th").click(); page.wait_for_timeout(400)
         page.locator("#rail-body .item[data-id='128'] button", has_text="Edit").click(); page.wait_for_timeout(400)
         page.fill("#rail-body form.form input[name='scheduled_date']", "2026-12-10")
         page.locator("#rail-body form.form button", has_text="Save").click(); page.wait_for_timeout(600)
         r = row(page, "fm_tasks", 128)
         t.ok(r["scheduled_date"] == "2026-12-10" and r["confirmed"] is True, f"the edit form sets the day and clears the ? ({r['scheduled_date']}, {r['confirmed']})")
         t.ok(any(m["kind"] == "move" and m["task_id"] == 128 for m in page.evaluate("window.__FAKE.tables.fm_moves")), "logged as a move")
-        t.ok("Nothing waiting" in page.locator("#rail-body").inner_text(), "the Inbox says it is empty")
+        t.ok("Nothing waiting" in page.locator("#rail-body").inner_text(), "the To-do list says it is empty")
+        t.eq(errors, [], f"no page errors: {errors}")
+        page.context.close()
+
+        # ---------- B2. third slip → back to the To-do list · big work view ----------
+        t.name = "slip"
+        w = world()
+        w["tasks"] += [task(901, "Slipped twice already", "2026-11-16", carried=2, carried_from="2026-11-12"),
+                       task(902, "Slipped twice, has a drop-dead", "2026-11-16", carried=2, carried_from="2026-11-12", dropdead_date="2026-11-20"),
+                       task(903, "Slipped once", "2026-11-16", carried=1, carried_from="2026-11-13")]
+        page, errors = site.open(w, now=NOW)
+        r1, r2, r3 = row(page, "fm_tasks", 901), row(page, "fm_tasks", 902), row(page, "fm_tasks", 903)
+        t.ok(r1["scheduled_date"] is None and r1["carried"] == 3, f"the third slip goes back to the To-do list ({r1['scheduled_date']}, ×{r1['carried']})")
+        t.ok(r2["scheduled_date"] == "2026-11-17" and r2["carried"] == 3, f"but a drop-dead item keeps riding on today ({r2['scheduled_date']}, ×{r2['carried']})")
+        t.ok(r3["scheduled_date"] == "2026-11-17" and r3["carried"] == 2, f"a second slip is still carried forward ({r3['scheduled_date']}, ×{r3['carried']})")
+        t.ok("To-do" in toast(page) and "Carried" in toast(page), f"the toast says both: {toast(page)!r}")
+        t.ok("slipped" in page.locator("#todo-btn .tn").inner_text(), f"the To-do button flags the slip: {page.locator('#todo-btn .tn').inner_text()!r}")
+        page.click("#todo-btn"); page.wait_for_timeout(500)
+        t.eq(page.locator("#rail-body .todo.slipped[data-id='901'] .slip").inner_text(), "SLIPPED ×3", "it is marked SLIPPED in the list")
+        page.locator("#rail-body .todo[data-id='901'] button", has_text="Today").first.click(); page.wait_for_timeout(600)
+        r1 = row(page, "fm_tasks", 901)
+        t.ok(r1["scheduled_date"] == "2026-11-17" and r1["carried"] == 0, f"putting it on a day himself starts the count over ({r1['scheduled_date']}, ×{r1['carried']})")
+        page.keyboard.press("Escape"); page.wait_for_timeout(300)
+        for word, ttl in (("Tasks", "TASKS"), ("Status", "STATUS"), ("Today", "TODAY"), ("To-do", "TO-DO LIST")):
+            page.locator("#rail-body .sec .lab.zoom", has_text=word).first.click(position={"x": 30, "y": 10}); page.wait_for_timeout(500)
+            t.ok(page.locator("#big-root .bigbox").count() == 1 and page.locator("#big-root .bigttl").inner_text().upper() == ttl, f"clicking the {word} label opens it big")
+            box = page.locator("#big-root .bigbox").bounding_box()
+            t.ok(box["width"] >= 1920 * 0.6 and box["height"] >= 1080 * 0.7, f"about two thirds of the screen ({box['width']:.0f} × {box['height']:.0f})")
+            if word == "Tasks":
+                t.ok(page.locator("#big-root .biggrid .item .actions button").count() >= 4, "every open task shows its buttons without a click")
+                page.fill("#big-root .bigcol .dropbox input >> nth=0", "Typed in the big view"); page.keyboard.press("Enter"); page.wait_for_timeout(600)
+                big = [r for r in tasks(page) if r["title"] == "Typed in the big view"]
+                t.ok(len(big) == 1 and big[0]["scheduled_date"] == "2026-11-17", f"its drop box adds to that day: {big}")
+                t.eq(page.locator("#big-root .bigbox").count(), 1, "and the big view stays open")
+            if word == "To-do": page.locator("#big-root .bighead .close").click()
+            else: page.keyboard.press("Escape")
+            page.wait_for_timeout(300)
+            t.eq(page.locator("#big-root.hidden").count(), 1, f"{'✕ Close' if word == 'To-do' else 'Esc'} closes it")
         t.eq(errors, [], f"no page errors: {errors}")
         page.context.close()
 

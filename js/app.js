@@ -80,6 +80,7 @@ const state = {
   billEditId: null,                                      // bill being edited (null = new)
   acctDraft: null,                                       // Accounts panel form
   feedToken: null,                                       // Apple Calendar feed token (fm_prefs), loaded on demand
+  big: null,                                             // the big work view: { kind: status | today | meetings | tasks | todo, date } — a panel card blown up mid-screen
 };
 // v59 — open cards. Clicking a task opens it where it sits and NEVER closes another one: a card that closed above
 // it would pull the one he just clicked out from under the mouse. Click an open card's header to close it; Done,
@@ -238,14 +239,18 @@ async function hardRefresh() {
 // counts one more slip (↻N on the chip) and remembers the day it was first due on. The
 // morning plan does the same at 5:30; this makes sure it happens the moment the app opens.
 async function carryForward() {
+  if (document.hidden) return 0;   // v61: only while he is looking — a window left open must not count the days he was away
   const today = todayISO();
   const late = state.tasks.filter((t) => !isDone(t) && t.scheduled_date && t.scheduled_date < today);
   if (!late.length) return 0;
-  const moved = [];
+  const moved = [], parked = [];
   for (const t of late) {
-    const to = t.bucket === "work" ? landDay(today, "work") : today;
-    const from = t.scheduled_date;
-    const patch = { scheduled_date: to, planned: false, carried: (t.carried || 0) + 1, carried_from: t.carried_from || from };
+    const from = t.scheduled_date, n = (t.carried || 0) + 1;
+    // v61: the third slip sends it back to the To-do list (do it, date it, or drop it) — unless it must not go quiet:
+    // urgent, promised to someone, or carrying a drop-dead. Those keep riding along on today.
+    const park = n >= SLIP_MAX && t.priority !== "urgent" && !t.promised_to && !t.dropdead_date;
+    const to = park ? null : (t.bucket === "work" ? landDay(today, "work") : today);
+    const patch = { scheduled_date: to, planned: false, carried: n, carried_from: t.carried_from || from };
     if (t.start_at) patch.start_at = null;   // the time was for the day it slipped from
     // only if nobody else (another window, the morning plan) moved it first
     const { data, error } = await db.from("fm_tasks").update(patch).eq("id", t.id).eq("scheduled_date", from).select("id");
@@ -253,13 +258,15 @@ async function carryForward() {
     const before = { scheduled_date: from, planned: t.planned, carried: t.carried || 0, carried_from: t.carried_from || null };
     if (t.start_at) before.start_at = t.start_at;
     Object.assign(t, patch);
-    db.from("fm_moves").insert({ batch_id: "carry-" + today, kind: "move", task_id: t.id, before, after: patch, reason: `Carried forward — not finished on ${fmtShort(from)}`, from_date: from, to_date: to }).then(() => {}, () => {});
-    moved.push(t);
+    db.from("fm_moves").insert({ batch_id: "carry-" + today, kind: "move", task_id: t.id, before, after: patch, reason: park ? `Slipped ${n}× — back to the To-do list (was on ${fmtShort(from)})` : `Carried forward — not finished on ${fmtShort(from)}`, from_date: from, to_date: to }).then(() => {}, () => {});
+    (park ? parked : moved).push(t);
   }
-  if (!moved.length) return 0;
-  const days = [...new Set(moved.map((t) => fmtShort(t.carried_from)))].slice(0, 3).join(", ");
-  toast(`Carried ${moved.length} unfinished item${moved.length === 1 ? "" : "s"} forward to today (from ${days})`, { ms: 7000 });
-  return moved.length;
+  if (!moved.length && !parked.length) return 0;
+  const bits = [];
+  if (moved.length) bits.push(`Carried ${moved.length} unfinished item${moved.length === 1 ? "" : "s"} forward to today (from ${[...new Set(moved.map((t) => fmtShort(t.carried_from)))].slice(0, 3).join(", ")})`);
+  if (parked.length) bits.push(`${parked.length} slipped ${SLIP_MAX}× → back in your To-do list`);
+  toast(bits.join(" · "), { ms: 7000 });
+  return moved.length + parked.length;
 }
 
 // once per session: anything that has sat in the Trash past TRASH_DAYS goes for good
@@ -404,7 +411,11 @@ const visible = (t) => inBucket(t);
 const isDone = (t) => t.status === "done";
 const tasksOn = (dateISO) => state.tasks.filter((t) => visible(t) && t.scheduled_date === dateISO).sort(dayOrder);
 const openOn = (dateISO) => tasksOn(dateISO).filter((t) => !isDone(t));
-const unscheduled = () => state.tasks.filter((t) => visible(t) && !t.scheduled_date && !isDone(t)).sort(byPriority);
+// v61 — the To-do list: everything with no day yet, Work and Home together (the Work / Home switch is for the calendar).
+// An item carried forward SLIP_MAX times comes back here marked SLIPPED instead of being dragged along forever.
+const SLIP_MAX = 3;
+const slipped = (t) => !t.scheduled_date && (t.carried || 0) >= SLIP_MAX;
+const unscheduled = () => state.tasks.filter((t) => !t.scheduled_date && !isDone(t)).sort((a, b) => (slipped(b) - slipped(a)) || byPriority(a, b));
 // done in the last N days (newest first), the Trash included so "did I finish that?" always has an answer
 const doneLog = (days = TRASH_DAYS) => {
   const cutoff = new Date(Date.now() - days * 86400000).toISOString();
@@ -467,8 +478,9 @@ async function moveTask(t, toISO, reason, { ask = true } = {}) {
   const from = t.scheduled_date;
   const patch = { scheduled_date: toISO, planned: false };
   if (t.start_at) patch.start_at = null;   // a new day starts with no time — set one there if it needs it
+  if (t.carried) { patch.carried = 0; patch.carried_from = null; }   // v61: he decided where it goes — the slip count starts over
   if (state.editId !== t.id) closeTask(t.id);   // it is leaving this spot: close its card
-  const ok = await patchTask(t, patch, { kind: "move", reason, label: `Move "${t.title}" ${from ? fmtShort(from) : "inbox"} → ${fmtShort(toISO)}` });
+  const ok = await patchTask(t, patch, { kind: "move", reason, label: `Move "${t.title}" ${from ? fmtShort(from) : "To-do"} → ${fmtShort(toISO)}` });
   return ok;
 }
 // order of a day (rulebook 5.3): urgent → promises due → drop-deads within 2 days → planned → high → normal → low · done last
@@ -552,6 +564,7 @@ function statusLine(t) {
   if (t.dropdead_date && t.dropdead_date < today) return { text: `Overdue ${daysBetween(t.dropdead_date, today)}d`, cls: "overdue" };
   if (t.status === "waiting") return { text: `Waiting on ${t.waiting_on || "…"}`, cls: "warn" };
   if (t.target_date && t.target_date < today) return { text: "Target missed", cls: "warn" };
+  if (slipped(t)) return { text: `Slipped ×${t.carried}${t.carried_from ? " · was " + fmtShort(t.carried_from).replace(",", "") : ""}`, cls: "warn" };
   if (t.carried > 0) return { text: `Carried ×${t.carried} · was ${fmtShort(t.carried_from || t.scheduled_date).replace(",", "")}`, cls: "warn" };
   if (t.planned) return { text: "Planned", cls: "" };
   return { text: STATUS[t.status] || "Not started", cls: "" };
@@ -579,9 +592,10 @@ function render(opts) {
   renderTop();
   if (MINI_ONLY) { renderMini($("mini-root")); updateBadge(); return; }
   document.body.classList.toggle("phone", isPhone());
-  if (isPhone()) { renderPhone(); updateBadge(); return; }
+  if (isPhone()) { renderPhone(); renderBig(); updateBadge(); return; }
   renderCalendar();
   renderRail();
+  renderBig();
   const lay = $("layout"), widthChange = lay.classList.contains("wide") !== !!state.panel;
   lay.classList.toggle("wide", !!state.panel);
   clearTimeout(render._settle);   // the panel slides to its new width in 0.18 s: the card opened from the calendar is placed again once it has settled
@@ -597,7 +611,9 @@ function renderTop() {
   if (badge) { const n = B.loaded ? pastDue(todayISO()).length : 0; badge.textContent = n ? `${n} LATE` : ""; badge.classList.toggle("hidden", !n); }
   const btn = $("tell-btn"), inp = $("quick-input");
   if (btn) { btn.classList.toggle("listening", voice.on); const l = btn.querySelector("span"); if (l) l.textContent = voice.on ? "Listening… press to send" : "Assistant"; }
-  if (inp) inp.placeholder = voice.on ? "Listening… say it at your pace" : "Quick add (Enter) — or type anything and press Assistant";
+  if (inp) inp.placeholder = voice.on ? "Listening… say it at your pace" : "Type a to-do, press Enter";
+  const tdb = $("todo-btn");
+  if (tdb) { const un = unscheduled(), ns = un.filter(slipped).length; const n = tdb.querySelector(".tn"); if (n) n.textContent = ns ? `${un.length} · ${ns} slipped` : String(un.length); tdb.classList.toggle("slip", ns > 0); tdb.classList.toggle("on", state.panel === "unscheduled"); }
 }
 
 function renderCalendar() {
@@ -1000,7 +1016,7 @@ async function setTime(t, dISO, min, why) {
   const dayChange = dISO !== t.scheduled_date;
   if (dayChange && !okToMove(t, dISO)) return false;
   const patch = { start_at: min == null ? null : atISO(dISO, min) };
-  if (dayChange) { patch.scheduled_date = dISO; patch.planned = false; }
+  if (dayChange) { patch.scheduled_date = dISO; patch.planned = false; if (t.carried) { patch.carried = 0; patch.carried_from = null; } }
   const label = min == null ? `Take the time off "${t.title}"` : `Set "${t.title}" to ${fmtMin(min)}${dayChange ? " " + fmtShort(dISO) : ""}`;
   return patchTask(t, patch, { kind: dayChange ? "move" : "update", reason: why, label });
 }
@@ -1266,10 +1282,14 @@ function renderDay(body) {
     body.append(wrap);
     return;
   }
+  dayBoard(body, dISO);
+}
+// the clock for one day + that day's task list. Day view draws it in the calendar; the big Today view draws it mid-screen.
+function dayBoard(body, dISO) {
   const wrap = el("div", "dayview2");
   if (showMeetings() && !isWeekend(dISO)) wrap.append(loadLine(dISO));
   const cols = el("div", "dv-cols");
-  cols.append(timeGrid([state.cursor], { rowH: DAY_ROW, mode: "day", view: "day" }));
+  cols.append(timeGrid([fromISO(dISO)], { rowH: DAY_ROW, mode: "day", view: "day" }));
   const side = el("div", "dv-side");
   const items = tasksOn(dISO), open = items.filter((t) => !isDone(t));
   const untimed = open.filter((t) => timedMin(t) == null), timed = open.filter((t) => timedMin(t) != null).sort((a, b) => timedMin(a) - timedMin(b));
@@ -1310,9 +1330,9 @@ function renderWeekTasks(r) {
   if (wkDone) { const sD = card(r, `Done this week · ${wkDone}`); const row = el("div", "row link", "✓ See what got done — Done log"); row.addEventListener("click", () => openPanel("done")); sD.append(row); }
   const inbox = unscheduled();
   const sI = card(r, `No day yet · ${inbox.length}`);
-  if (!inbox.length) sI.append(el("div", "empty", "Inbox is empty."));
+  if (!inbox.length) sI.append(el("div", "empty", "To-do list is empty."));
   inbox.slice(0, 6).forEach((t) => rowFor(sI, t, { at: "wkinbox" }));
-  if (inbox.length > 6) { const m = el("div", "row link", `+${inbox.length - 6} more — open the inbox`); m.addEventListener("click", () => openUnscheduled()); sI.append(m); }
+  if (inbox.length > 6) { const m = el("div", "row link", `+${inbox.length - 6} more — open the To-do list`); m.addEventListener("click", () => openUnscheduled()); sI.append(m); }
 }
 
 // ---------- Set time popover: open slots first, or type one ----------
@@ -1653,8 +1673,8 @@ function renderBrainPanel(r) {
       const ul = el("ul", "acts");
       m.actions.forEach((a) => {
         let line = "";
-        if (a.kind === "add") line = `Added "${a.title}"${a.to ? " on " + fmtShort(a.to) : " (unscheduled)"}`;
-        else if (a.kind === "move") line = `Moved "${a.title}" ${a.from ? fmtShort(a.from) : "unscheduled"} → ${a.to ? fmtShort(a.to) : "unscheduled"}${a.reason ? ": " + a.reason : ""}`;
+        if (a.kind === "add") line = `Added "${a.title}"${a.to ? " on " + fmtShort(a.to) : " to your To-do list"}`;
+        else if (a.kind === "move") line = `Moved "${a.title}" ${a.from ? fmtShort(a.from) : "To-do"} → ${a.to ? fmtShort(a.to) : "To-do"}${a.reason ? ": " + a.reason : ""}`;
         else if (a.kind === "update") line = `Updated "${a.title}"${a.reason ? ": " + a.reason : ""}`;
         else if (a.kind === "complete") line = `Done: "${a.title}"`;
         else if (a.kind === "delete") line = `Removed "${a.title}" (it's in the Trash)`;
@@ -1715,11 +1735,16 @@ function renderBrainPanel(r) {
 
 
 // a panel card: olive label strip + rows
-function card(r, label, { sub = "", cls = "" } = {}) {
+function card(r, label, { sub = "", cls = "", zoom = null } = {}) {
   const s = el("section", "sec" + (cls ? " " + cls : ""));
   const lab = el("div", "lab", label);
   if (sub) lab.append(el("small", "", sub));
   s.append(lab);
+  // v61: click the label → this card opens big in the middle of the screen (desktop). The ⤢ mark is drawn by the style sheet.
+  if (zoom && !inBig && !isPhone() && !MINI_ONLY) {
+    lab.classList.add("zoom"); lab.title = "Click to open this big, in the middle of the screen";
+    lab.addEventListener("click", (e) => { if (!e.target.closest("button")) openBig(zoom.kind, zoom.date); });
+  }
   r.append(s);
   return s;
 }
@@ -1754,9 +1779,61 @@ function workLeftText() {
 // which task Adam should be on right now: first open item on today in the day's order
 function nextUp() {
   const today = todayISO();
-  const open = tasksOn(today).filter((t) => t.status !== "done");
+  const all = tasksOn(today).filter((t) => t.status !== "done");
+  // v61: on a work day between 7 and 4 the next thing is a WORK thing; home items wait their turn (Both view)
+  const h = nowMinutes() / 60, workTime = state.bucket === "both" && dayCapacity(today) > 0 && h >= DAY_START && h < DAY_END;
+  const open = workTime && all.some((t) => t.bucket === "work") ? all.filter((t) => t.bucket === "work") : all;
   const working = open.find((t) => t.status === "working");
   return working || open[0] || null;
+}
+
+// the Status card: what is at risk, bills past due, the To-do count, Done log, Trash, Undo. Drawn in the panel and in the big view.
+function statusCard(r) {
+  const today = todayISO();
+  const overdue = state.tasks.filter((t) => visible(t) && t.status !== "done" && t.dropdead_date && t.dropdead_date < today);
+  const dueToday = state.tasks.filter((t) => visible(t) && t.status !== "done" && t.dropdead_date === today);
+  const overDays = [];
+  for (let i = 0; i < 7; i++) { const d = iso(addDays(new Date(), i)); if (!isWeekend(d) && dayLoad(d).over && showMeetings()) overDays.push(d); }
+  const parts = [];
+  if (overdue.length) parts.push(`!! ${overdue.length} overdue`);
+  if (dueToday.length) parts.push(`${dueToday.length} drop-dead today`);
+  if (overDays.length) parts.push(`${overDays.length} day${overDays.length === 1 ? "" : "s"} over 8 h`);
+  const lateBills = B.loaded ? pastDue(today).length : 0;
+  if (lateBills) parts.push(`!! ${lateBills} bill${lateBills === 1 ? "" : "s"} past due`);
+  const sStat = card(r, "Status", { zoom: { kind: "status" } });
+  sStat.append(el("div", "status" + (parts.length ? "" : " ok"), parts.length ? parts.join(" · ") : "On track"));
+  if (B.loaded) {   // bills: a past-due line in every view (they always get paid); the month tally only on Home / Both
+    const late = pastDue(today);
+    if (late.length) {
+      const row = el("div", "row link bills-late");
+      row.append(el("b", "", `!! ${late.length} bill${late.length === 1 ? "" : "s"} past due`), el("i", "", `${money(amountOf(late))} · $ Bills →`));
+      row.title = late.map((o) => `${o.bill.name} ${money(o.bill.amount)} — due ${fmtShort(o.due)}`).join("\n");
+      row.addEventListener("click", () => setBucket("bills")); sStat.append(row);
+    } else if (state.bucket !== "work") {
+      const d = new Date(), S = monthStats(d.getFullYear(), d.getMonth(), today), nx = nextDue(today);
+      const row = el("div", "row link");
+      row.append(el("b", "", `$ Bills: ${money(S.left, false)} left this month`), el("i", "", nx ? `next ${nx.bill.name} ${money(nx.bill.amount, false)} ${fmtShort(nx.due).split(",")[0]} →` : "→"));
+      row.addEventListener("click", () => setBucket("bills")); sStat.append(row);
+    }
+  }
+  const risky = state.tasks.filter((t) => visible(t) && t.status !== "done" && t.scheduled_date !== today && (
+    (t.dropdead_date && t.dropdead_date < today) || (t.target_date && t.target_date < today)
+  )).sort(byPriority);
+  risky.slice(0, 4).forEach((t) => rowFor(sStat, t, { at: "risk" }));
+  const un = unscheduled(), nSlip = un.filter(slipped).length;
+  const inbox = el("div", "row link"); inbox.append(el("b", "", `To-do: ${un.length} waiting`), el("i", "", nSlip ? `!! ${nSlip} slipped — do it, date it or drop it →` : un.length ? "pull one onto a day →" : "→"));
+  inbox.addEventListener("click", () => openUnscheduled());
+  sStat.append(inbox);
+  doneTrashRows(sStat);
+  // the last change he made here, with the way back
+  if (undoStack.length) {
+    const u = undoStack[undoStack.length - 1];
+    const row = el("div", "row undo");
+    const b = el("button", "btn sm", "↶ Undo"); b.title = "Ctrl+Z works too"; b.addEventListener("click", undoLast);
+    row.append(b, el("span", "ulab", u.label));
+    sStat.append(row);
+  }
+  return sStat;
 }
 
 function renderSkinny(r) {
@@ -1797,54 +1874,19 @@ function renderSkinny(r) {
     sNext.append(el("div", "empty", todayItems.length ? "Everything on today is done." : "Nothing on today. Quick add or tell your assistant."));
   }
 
-  // 2. STATUS
-  const overdue = state.tasks.filter((t) => visible(t) && t.status !== "done" && t.dropdead_date && t.dropdead_date < today);
-  const dueToday = state.tasks.filter((t) => visible(t) && t.status !== "done" && t.dropdead_date === today);
-  const overDays = [];
-  for (let i = 0; i < 7; i++) { const d = iso(addDays(new Date(), i)); if (!isWeekend(d) && dayLoad(d).over && showMeetings()) overDays.push(d); }
-  const parts = [];
-  if (overdue.length) parts.push(`!! ${overdue.length} overdue`);
-  if (dueToday.length) parts.push(`${dueToday.length} drop-dead today`);
-  if (overDays.length) parts.push(`${overDays.length} day${overDays.length === 1 ? "" : "s"} over 8 h`);
-  const lateBills = B.loaded ? pastDue(today).length : 0;
-  if (lateBills) parts.push(`!! ${lateBills} bill${lateBills === 1 ? "" : "s"} past due`);
-  const sStat = card(r, "Status");
-  sStat.append(el("div", "status" + (parts.length ? "" : " ok"), parts.length ? parts.join(" · ") : "On track"));
-  if (B.loaded) {   // bills: a past-due line in every view (they always get paid); the month tally only on Home / Both
-    const late = pastDue(today);
-    if (late.length) {
-      const row = el("div", "row link bills-late");
-      row.append(el("b", "", `!! ${late.length} bill${late.length === 1 ? "" : "s"} past due`), el("i", "", `${money(amountOf(late))} · $ Bills →`));
-      row.title = late.map((o) => `${o.bill.name} ${money(o.bill.amount)} — due ${fmtShort(o.due)}`).join("\n");
-      row.addEventListener("click", () => setBucket("bills")); sStat.append(row);
-    } else if (state.bucket !== "work") {
-      const d = new Date(), S = monthStats(d.getFullYear(), d.getMonth(), today), nx = nextDue(today);
-      const row = el("div", "row link");
-      row.append(el("b", "", `$ Bills: ${money(S.left, false)} left this month`), el("i", "", nx ? `next ${nx.bill.name} ${money(nx.bill.amount, false)} ${fmtShort(nx.due).split(",")[0]} →` : "→"));
-      row.addEventListener("click", () => setBucket("bills")); sStat.append(row);
-    }
-  }
-  const risky = state.tasks.filter((t) => visible(t) && t.status !== "done" && t.scheduled_date !== today && (
-    (t.dropdead_date && t.dropdead_date < today) || (t.target_date && t.target_date < today)
-  )).sort(byPriority);
-  risky.slice(0, 4).forEach((t) => rowFor(sStat, t, { at: "risk" }));
-  const un = unscheduled();
-  const inbox = el("div", "row link"); inbox.append(el("b", "", `Inbox: ${un.length} unscheduled`), el("i", "", un.length ? "give each a day →" : ""));
-  inbox.addEventListener("click", () => openUnscheduled());
-  sStat.append(inbox);
-  doneTrashRows(sStat);
-  // the last change he made here, with the way back
-  if (undoStack.length) {
-    const u = undoStack[undoStack.length - 1];
-    const row = el("div", "row undo");
-    const b = el("button", "btn sm", "↶ Undo"); b.title = "Ctrl+Z works too"; b.addEventListener("click", undoLast);
-    row.append(b, el("span", "ulab", u.label));
-    sStat.append(row);
-  }
+  // 2. TO-DO — things with no day yet, right under Next up (v61)
+  const td = unscheduled();
+  const sTodo = card(r, `To-do · ${td.length}`, { sub: "no day yet", zoom: { kind: "todo" } });
+  if (!td.length) sTodo.append(el("div", "empty", "Nothing waiting. Type one up top or tell the Assistant — no day needed."));
+  td.slice(0, 5).forEach((t) => rowFor(sTodo, t, { at: "todo", when: slipped(t) ? "SLIPPED" : "" }));
+  { const m = el("div", "row link", td.length > 5 ? `+${td.length - 5} more — open the To-do list →` : "Open the To-do list →"); m.addEventListener("click", () => openUnscheduled()); sTodo.append(m); }
+
+  // 3. STATUS
+  statusCard(r);
 
   // 3. TODAY — 7 to 4 timeline
   const L = dayLoad(today);
-  const sToday = card(r, "Today · " + fromISO(today).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" }));
+  const sToday = card(r, "Today · " + fromISO(today).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" }), { zoom: { kind: "today" } });
   if (showMeetings()) {
     const tl = el("div", "tl");
     const bar = el("div", "tlbar");
@@ -1878,7 +1920,7 @@ function renderSkinny(r) {
     const offs = offOn(today);
     const nHid = new Set(state.hiddenMeetings.map((m) => m.title)).size;
     if (ms.length || offs.length || nHid) {
-      const sM = card(r, "Meetings", { sub: "from Outlook" });
+      const sM = card(r, "Meetings", { sub: "from Outlook", zoom: { kind: "meetings" } });
       offs.forEach((m) => { const row = el("div", "row wrap" + (isHoliday(m) ? " holiday" : "")); row.innerHTML = `◇ <b>${esc(m.title)}</b><i>day off</i>`; sM.append(row); });
       ms.forEach((m) => {
         const row = el("div", "row link");
@@ -1919,7 +1961,7 @@ function renderSkinny(r) {
   }
 
   // 6. TASKS (today)
-  const sT = card(r, `Tasks · ${open.length} open`, { sub: todayItems.length - open.length ? `${todayItems.length - open.length} done today` : "" });
+  const sT = card(r, `Tasks · ${open.length} open`, { sub: todayItems.length - open.length ? `${todayItems.length - open.length} done today` : "", zoom: { kind: "tasks" } });
   todayItems.forEach((t) => rowFor(sT, t, { at: "today" }));
   if (!todayItems.length) sT.append(el("div", "empty", "Nothing scheduled today."));
   if (state.meetingsSync) sT.append(el("div", "hint", `Outlook checked ${new Date(state.meetingsSync).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })} · every 15 min`));
@@ -1975,11 +2017,11 @@ function renderTrashPanel(r) {
     if (isDone(t)) head.append(el("span", "status-pill done", "✓ Done"));
     c.append(head);
     const d = el("div", "detail");
-    d.textContent = `Removed ${whenShort(t.deleted_at)} · was on ${t.scheduled_date ? fmtShort(t.scheduled_date) : "no day (inbox)"} · ${t.bucket === "home" ? "Home" : "Work"}${t.job ? " · " + t.job : ""}`;
+    d.textContent = `Removed ${whenShort(t.deleted_at)} · was on ${t.scheduled_date ? fmtShort(t.scheduled_date) : "no day (To-do)"} · ${t.bucket === "home" ? "Home" : "Work"}${t.job ? " · " + t.job : ""}`;
     c.append(d);
     const a = el("div", "actions r2");
-    const back = el("button", "btn sm olive", "↶ Put back"); back.title = "Back where it was" + (t.scheduled_date ? ` (${fmtShort(t.scheduled_date)})` : " (the Inbox)");
-    back.addEventListener("click", async () => { if (await putBack(t)) toast(`Put back "${t.title}"` + (t.scheduled_date ? ` on ${fmtShort(t.scheduled_date)}` : " in the Inbox"), { undo: true }); });
+    const back = el("button", "btn sm olive", "↶ Put back"); back.title = "Back where it was" + (t.scheduled_date ? ` (${fmtShort(t.scheduled_date)})` : " (the To-do list)");
+    back.addEventListener("click", async () => { if (await putBack(t)) toast(`Put back "${t.title}"` + (t.scheduled_date ? ` on ${fmtShort(t.scheduled_date)}` : " in your To-do list"), { undo: true }); });
     const gone = el("button", "btn sm danger", "Delete for good"); gone.addEventListener("click", () => deleteForGood(t));
     a.append(back, gone); c.append(a);
     s.append(c);
@@ -2127,7 +2169,7 @@ function renderPhoneWeek(r) {
   // promises you owe this week + inbox count, short
   const un = unscheduled();
   const foot = el("div", "sec pfoot");
-  const inbox = el("div", "row link"); inbox.append(el("b", "", `Inbox: ${un.length} unscheduled`), el("i", "", un.length ? "give each a day →" : "")); inbox.addEventListener("click", () => openUnscheduled()); foot.append(inbox);
+  const inbox = el("div", "row link"); inbox.append(el("b", "", `To-do: ${un.length} waiting`), el("i", "", un.length ? "pull one onto a day →" : "→")); inbox.addEventListener("click", () => openUnscheduled()); foot.append(inbox);
   doneTrashRows(foot);
   if (undoStack.length) { const u = el("div", "row undo"); const b = el("button", "btn sm", "↶ Undo"); b.addEventListener("click", undoLast); u.append(b, el("span", "ulab", undoStack[undoStack.length - 1].label)); foot.append(u); }
   const out = el("div", "row"); const lo = el("button", "btn ghost sm", "Sign out"); lo.addEventListener("click", () => $("logout-btn").click()); out.append(lo, el("i", "", document.querySelector(".ver")?.textContent || "")); foot.append(out);
@@ -2220,17 +2262,17 @@ function renderDayPanel(r) {
   // v59: the list keeps the day's order. The task he clicked opens right where it sits, framed and tagged SELECTED;
   // nothing is pulled to the top (keepRail brings it into view when the click came from the calendar).
   if (showMeetings() && !isWeekend(d)) {
-    const sH = card(r, "Hours"); sH.append(loadLine(d));
+    const sH = card(r, "Hours", { zoom: { kind: "today", date: d } }); sH.append(loadLine(d));
     const ms = meetingsOn(d);
     if (ms.length) {
-      const sM = card(r, "Meetings", { sub: "from your PCI Outlook" });
+      const sM = card(r, "Meetings", { sub: "from your PCI Outlook", zoom: { kind: "meetings", date: d } });
       const box = el("div", "mtgs");
       ms.sort((a, b) => (a.all_day === b.all_day ? a.start_at.localeCompare(b.start_at) : a.all_day ? -1 : 1)).forEach((m) => box.append(meetingCard(m)));
       sM.append(box);
     }
   }
   const nDone = items.filter(isDone).length;
-  const sT = card(r, "Tasks", { sub: nDone ? `${items.length - nDone} open · ${nDone} done — click one to open it right here` : "click one to open it right here" });
+  const sT = card(r, "Tasks", { sub: nDone ? `${items.length - nDone} open · ${nDone} done — click one to open it right here` : "click one to open it right here", zoom: { kind: "tasks", date: d } });
   if (!items.length) sT.append(el("div", "empty", "Nothing here yet. Quick add puts new things on this day."));
   items.forEach((t) => sT.append(itemCard(t)));
   // coming up (next 5 days)
@@ -2244,10 +2286,10 @@ function renderDayPanel(r) {
 
 function renderUnscheduledPanel(r) {
   const items = unscheduled();
-  panelHeader(r, "Inbox · unscheduled", String(items.length));
-  const sT = card(r, "Give each one a day", { sub: "open it and set Scheduled" });
-  if (!items.length) sT.append(el("div", "empty", "Nothing waiting to be scheduled."));
-  items.forEach((t) => sT.append(itemCard(t)));
+  panelHeader(r, "To-do list", "no day yet");
+  const sT = card(r, `To-do · ${items.length}`, { sub: "tap a button or drag it onto a day", zoom: { kind: "todo" } });
+  sT.append(dropBox(null));
+  todoList(sT, { key: "card" });
 }
 
 // ---------- Add task panel: what · when · priority · how long · which calendar ----------
@@ -2286,14 +2328,14 @@ function renderAddPanel(r) {
   sW.append(wrap);
 
   // WHEN
-  const sD = card(r, "When", { sub: k.date ? fmtLong(k.date) : "Inbox (no date)" });
+  const sD = card(r, "When", { sub: k.date ? fmtLong(k.date) : "To-do list (no day)" });
   const days = el("div", "picks");
   addDayChoices().forEach((c) => opt(days, c.label, k.date === c.date, () => { k.date = c.date; }));
   const custom = k.date && !addDayChoices().some((c) => c.date === k.date);
   const pickD = el("button", "o date" + (custom ? " on" : ""), custom ? `▦ ${fmtShort(k.date)}` : "▦ Pick a date…"); pickD.type = "button"; pickD.title = "Opens a calendar — click any day";
   pickD.addEventListener("click", (e) => { e.stopPropagation(); openDatePop(pickD, k.date, (d) => { k.date = d; render({ now: true }); }); });
   days.append(pickD);
-  opt(days, "No date", !k.date, () => { k.date = null; }, "Goes to the Inbox; give it a day later");
+  opt(days, "No date", !k.date, () => { k.date = null; }, "Goes to your To-do list; give it a day later");
   sD.append(days);
 
   // PRIORITY
@@ -2325,7 +2367,7 @@ function renderAddPanel(r) {
   plan.title = "AP files these and reshuffles the day around them";
   plan.addEventListener("click", () => {
     const v = lines(); if (!v.length) { toast("Type or say what to add first"); return; }
-    const where = k.date ? `on ${fmtLong(k.date)} (${k.date})` : "in the inbox (no date yet)";
+    const where = k.date ? `on ${fmtLong(k.date)} (${k.date})` : "in my To-do list (no day yet — leave scheduled_date empty)";
     const size = k.hrs ? `${k.hrs} h` : k.sizeSet ? SIZE[k.size] : "1 hr (my guess — leave it unconfirmed)";
     state.addDraft = "";
     askBrain(`Add to my ${addBucket()} calendar ${where}: ${v.join("; ")}. Priority ${PRI[k.priority].label}, size ${size}.${k.date ? " Pencil them in as planned and reshuffle anything else on that day that no longer fits." : ""}`);
@@ -2342,7 +2384,7 @@ function renderAddPanel(r) {
       if (await insertTask(row)) n++;
     }
     state.addDraft = "";
-    toast(`${n} added ${k.date ? "to " + fmtShort(k.date) : "to the Inbox"}`);
+    toast(`${n} added ${k.date ? "to " + fmtShort(k.date) : "to your To-do list"}`);
     render({ now: true });
   });
   act.append(plan, save);
@@ -2359,10 +2401,11 @@ function renderAddPanel(r) {
 
 // ---------- item card ----------
 function itemCard(t, key = "card:" + t.id) {
-  const open = isOpenKey(key), sel = open && selKey() === key;
-  const card = el("div", `item p-${t.priority}` + (t.planned ? " planned" : "") + (t.status === "done" ? " is-done" : "") + (open ? " opened" : "") + (sel ? " picked" : ""));
+  // in the big Tasks view every open task shows its buttons without a click ("big:" keys)
+  const real = isOpenKey(key), open = real || (inBig && key.startsWith("big:") && !isDone(t)), sel = real && selKey() === key;
+  const card = el("div", `item p-${t.priority}` + (t.planned ? " planned" : "") + (t.status === "done" ? " is-done" : "") + (real ? " opened" : "") + (sel ? " picked" : ""));
   card.dataset.id = t.id; card.dataset.at = key;
-  if (open) card.append(el("span", "pick-tag" + (sel ? "" : " quiet"), sel ? "▸ SELECTED" : "OPEN"));   // same strip on every open card, so nothing shifts when the selection moves on
+  if (real) card.append(el("span", "pick-tag" + (sel ? "" : " quiet"), sel ? "▸ SELECTED" : "OPEN"));   // same strip on every open card, so nothing shifts when the selection moves on
   const head = el("div", "head");
   const chip = el("span", `chip p-${t.priority}`, `${PRI[t.priority].mark} ${PRI[t.priority].label}`);
   const title = el("span", "title", t.title);
@@ -2405,8 +2448,9 @@ function itemCard(t, key = "card:" + t.id) {
       const r1 = el("div", "actions r4");
       if (!isDone(t)) r1.append(btn("✓ Done", async () => { closeTask(t.id); if (await markDone(t)) toast(`Done: "${t.title}" — it stays on the day, faded`, { undo: true }); }, "btn sm olive"));
       else r1.append(btn("Reopen", async () => { if (await reopen(t)) toast(`Reopened "${t.title}"`, { undo: true }); }));
+      if (!t.scheduled_date && !isDone(t)) { const m = btn("→ Today", () => moveTo(todayISO(), "From the To-do list → today")); m.title = "Put it on today (work skips weekends and days off)"; r1.append(m); }
       { const m = btn("→ Tomorrow", () => moveTo(iso(addDays(new Date(), 1)), "Moved to tomorrow from the panel")); m.title = "Move it to tomorrow (work skips weekends and days off)"; r1.append(m); }
-      { const m = btn("→ +1 week", () => moveTo(iso(addDays(t.scheduled_date ? fromISO(t.scheduled_date) : new Date(), 7)), "Pushed a week from the panel")); m.title = "Move it a week later"; r1.append(m); }
+      if (t.scheduled_date || isDone(t)) { const m = btn("→ +1 week", () => moveTo(iso(addDays(t.scheduled_date ? fromISO(t.scheduled_date) : new Date(), 7)), "Pushed a week from the panel")); m.title = "Move it a week later"; r1.append(m); }
       { const c = btn("▦ Pick a day"); c.title = "Opens a calendar — click the day to move it there";
         c.addEventListener("click", (e) => { e.stopPropagation(); openDatePop(c, t.scheduled_date, async (d) => { if (await moveTask(t, d, `Moved to ${fmtShort(d)} from the panel calendar`)) toast(`Moved to ${fmtShort(d)}`, { undo: true }); }); }); r1.append(c); }
       card.append(r1);
@@ -2418,6 +2462,9 @@ function itemCard(t, key = "card:" + t.id) {
       const r3 = el("div", "actions");
       if (t.status === "not_started" || t.status === "waiting") r3.append(btn("Working", () => patchTask(t, { status: "working" }, { reason: "Marked Working in the app", label: `Working on "${t.title}"` })));
       if (t.scheduled_date && !isDone(t)) { const tm = timedMin(t); const b = btn(tm != null ? `Time: ${fmtMin(tm)} — change` : "Set a time"); b.title = "Put it on the clock: pick an open slot or type a time"; b.addEventListener("click", (e) => { e.stopPropagation(); openTimePop(t, b, t.scheduled_date); }); r3.append(b); }
+      if (!t.scheduled_date && !isDone(t)) { const b = btn("Set a time today"); b.title = "Put it on today's clock: pick an open slot or type a time"; b.addEventListener("click", (e) => { e.stopPropagation(); openTimePop(t, b, landDay(todayISO(), t.bucket)); }); r3.append(b); }
+      if (t.scheduled_date && !isDone(t)) { const b = btn("→ To-do list", async () => { closeTask(t.id); if (await patchTask(t, { scheduled_date: null, start_at: null, planned: false }, { kind: "move", reason: "Taken off the calendar → To-do list", label: `"${t.title}" → To-do list` })) toast(`"${t.title}" is in your To-do list — no day`, { undo: true }); }); b.title = "Take it off the calendar. It waits in the To-do list until you give it a day."; r3.append(b); }
+      if (!isDone(t)) { const to = t.bucket === "home" ? "work" : "home"; const b = btn(to === "home" ? "→ Home" : "→ Work", () => patchTask(t, { bucket: to }, { reason: "Switched calendar in the app", label: `"${t.title}" → ${to === "home" ? "Home" : "Work"}` })); b.title = "Switch which calendar it belongs to"; r3.append(b); }
       if (t.planned) r3.append(btn("Make it real", () => patchTask(t, { planned: false }, { reason: "Planned → real, in the app", label: `Make "${t.title}" real` })));
       if (!t.confirmed && t.status !== "done") { const q = btn("? Set est. time + priority"); q.addEventListener("click", (e) => { e.stopPropagation(); openQuickFix(t, q); }); r3.append(q); }
       if (r3.children.length) card.append(r3);
@@ -2495,7 +2542,7 @@ function openDay(dateISO, taskId = null) {
   state.panelJump = taskId != null ? "jump" : false;   // a task clicked on the calendar is brought into view in the panel, expanded where it sits
   render({ now: true });
 }
-function openUnscheduled(taskId = null) { state.panel = "unscheduled"; state.openId = taskId; state.editId = null; state.panelJump = taskId != null ? "jump" : false; render({ now: true }); }
+function openUnscheduled(taskId = null) { state.big = null; if (billsMode() && !isPhone()) { state.bucket = "both"; localStorage.setItem("fm.bucket", "both"); } state.panel = "unscheduled"; state.openId = taskId; state.editId = null; state.panelJump = taskId != null ? "jump" : false; render({ now: true }); }
 function openAdd() { state.panel = "add"; state.openId = null; state.editId = null; render({ now: true }); }
 function closePanel() { state.panel = null; state.openId = null; state.billOpenAt = []; state.editId = null; state.billOpen = null; state.billDraft = null; state.billEditId = null; if (state.tab === "add" || state.tab === "brain") state.tab = "week"; render({ now: true }); }
 function openBillDay(dateISO, billId = null) {
@@ -2544,17 +2591,142 @@ function parseQuick(text) {
   return out;
 }
 
-async function quickAdd(text) {
+// v61: no day typed = it goes to the To-do list (nothing is forced onto today). A day typed, or typed inside an open day, = that day.
+async function quickAdd(text, { date = undefined, stay = false } = {}) {
   const p = parseQuick(text);
   if (!p.title) return;
-  const date = p.date || (state.panel === "day" && state.selected ? state.selected : (state.view === "day" ? iso(state.cursor) : todayISO()));
-  const row = { title: p.title, priority: p.priority, bucket: p.bucket || (state.bucket === "both" ? "work" : state.bucket === "bills" ? "home" : state.bucket), job: p.job, scheduled_date: date, source: "quick" };
+  const here = date !== undefined ? date : (state.panel === "day" && state.selected ? state.selected : (state.view === "day" && !isPhone() ? iso(state.cursor) : null));
+  const when = p.date || here || null;
+  const row = { title: p.title, priority: p.priority, bucket: p.bucket || (state.bucket === "both" ? "work" : state.bucket === "bills" ? "home" : state.bucket), job: p.job, scheduled_date: when, source: "quick" };
   const t = await insertTask(row);
   if (!t) return;
-  toast(`Added to ${fmtShort(date)} — set size, target and drop-dead if it has them`);
+  if (!when) {
+    toast(`In your To-do list: "${t.title}" — give it a day when you're ready`, { undo: true });
+    const tb = $("todo-btn"); if (tb) { tb.classList.remove("bump"); void tb.offsetWidth; tb.classList.add("bump"); }
+  } else toast(`Added to ${fmtShort(when)} — set size, target and drop-dead if it has them`);
+  if (stay || !when) {   // dropped from a drop box (or with no day): stay where he is, ready for the next one
+    render({ now: true });
+    if (stay) requestAnimationFrame(() => document.querySelector(state.big ? "#big-root .dropbox input" : "#rail .dropbox input")?.focus());
+    return;
+  }
   // open it in edit mode so target / drop-dead get asked right away
-  state.selected = date; state.panel = "day"; state.openId = t.id; state.editId = t.id; state.panelJump = "jump";
+  state.selected = when; state.panel = "day"; state.openId = t.id; state.editId = t.id; state.panelJump = "jump";
   render();
+}
+
+// a drop box: type a thing, Enter. dISO = the day it lands on; null = the To-do list.
+function dropBox(dISO = null) {
+  const f = el("form", "dropbox"); f.autocomplete = "off";
+  const i = el("input"); i.type = "text"; i.placeholder = dISO ? `Add to ${fmtShort(dISO)} — type it, press Enter` : "Drop a to-do here — type it, press Enter";
+  i.setAttribute("aria-label", i.placeholder);
+  f.append(el("span", "plus", "+"), i);
+  f.addEventListener("submit", async (e) => { e.preventDefault(); const v = i.value.trim(); if (!v) return; i.value = ""; await quickAdd(v, { date: dISO, stay: true }); });
+  return f;
+}
+
+// ---------- To-do list (v61): one line per thing with no day, and the buttons that put it somewhere ----------
+function todoRow(t, key, day = null) {
+  if (isOpenKey(key)) return itemCard(t, key);   // clicked open: the full card (details, Edit, Remove)
+  const today = todayISO(), land = (d) => landDay(d, t.bucket);
+  const c = el("div", `todo p-${t.priority}` + (slipped(t) ? " slipped" : "")); c.dataset.at = key; c.dataset.id = t.id;
+  c.draggable = true;
+  c.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/plain", String(t.id)); e.dataTransfer.effectAllowed = "move"; });
+  const head = el("div", "th");
+  head.append(el("span", "sym" + (t.priority === "urgent" ? " u" : ""), PRI[t.priority].mark), el("span", "tt", t.title));
+  head.append(el("span", "bk", t.bucket === "home" ? "Home" : "Work"));
+  if (slipped(t)) head.append(el("span", "slip", `SLIPPED ×${t.carried}`));
+  head.title = tooltip(t) + " — click for details, Edit and Remove · or drag it onto a day";
+  head.addEventListener("click", () => toggleKey(key, c));
+  const go = async (want, why) => { const to = land(want); if (await moveTask(t, to, why)) toast(to !== want ? `${fmtShort(want)} is ${whyOff(want)} → it's on ${fmtShort(to)}` : `"${t.title}" is on ${fmtShort(to)}`, { undo: true }); };
+  const tb = el("div", "tb");
+  const mk = (label, tip, fn, cls = "") => { const b = el("button", "btn sm" + (cls ? " " + cls : ""), label); b.type = "button"; b.title = tip; b.addEventListener("click", (e) => { e.stopPropagation(); fn(b); }); tb.append(b); return b; };
+  if (day && day !== today) mk(`→ ${fmtShort(day).replace(",", "")}`, "Put it on the day you have open", () => go(day, `From the To-do list → ${fmtShort(day)}`), "olive");
+  mk("Today", "Put it on today", () => go(today, "From the To-do list → today"));
+  mk("Tomorrow", "Put it on tomorrow (work skips weekends and days off)", () => go(iso(addDays(new Date(), 1)), "From the To-do list → tomorrow"));
+  mk("▦ Day", "Pick any day on a calendar", (b) => openDatePop(b, today, async (d) => { if (await moveTask(t, d, `From the To-do list → ${fmtShort(d)}`)) toast(`"${t.title}" is on ${fmtShort(d)}`, { undo: true }); }));
+  mk("⏱ Time", "Put it on today's clock: pick an open slot or type a time", (b) => openTimePop(t, b, land(today)));
+  mk(t.bucket === "home" ? "→ Work" : "→ Home", "Switch which calendar it belongs to", () => patchTask(t, { bucket: t.bucket === "home" ? "work" : "home" }, { reason: "Switched calendar in the To-do list", label: `"${t.title}" → ${t.bucket === "home" ? "Work" : "Home"}` }));
+  mk("✓ Done", "Mark it done", async () => { if (await markDone(t)) toast(`Done: "${t.title}"`, { undo: true }); }, "olive");
+  c.append(head, tb);
+  return c;
+}
+function todoList(sec, { key = "todo", day = null, only = null } = {}) {
+  const items = unscheduled().filter((t) => !only || t.bucket === only);
+  if (!items.length) sec.append(el("div", "empty", "Nothing waiting. Type one in, or tell the Assistant — no day needed."));
+  items.forEach((t) => sec.append(todoRow(t, `${key}:${t.id}`, day)));
+  return items;
+}
+
+// ---------- big work view (v61): a panel card blown up in the middle of the screen ----------
+// Click a label (Status · Today · Meetings · Tasks · To-do) → about two thirds of the screen, bigger type, every button out.
+// ✕ Close, Esc, or a click outside closes it. Drawn from the same data and the same builders as the panel.
+const BIG = { status: "Status", today: "Today", meetings: "Meetings", tasks: "Tasks", todo: "To-do list" };
+let inBig = false;
+function openBig(kind, date = null) { closeQuickFix(); state.big = { kind, date: date || todayISO() }; render({ now: true }); }
+function closeBig() { if (!state.big) return; state.big = null; state.editId = null; render({ now: true }); }
+function renderBig() {
+  const root = $("big-root"); if (!root) return;
+  const b = state.big;
+  if (!b || isPhone() || MINI_ONLY || billsMode()) { if (b) state.big = null; root.classList.add("hidden"); root.innerHTML = ""; renderBig._key = null; return; }
+  const key = b.kind + "|" + b.date, oldBody = root.querySelector(".bigbody"), top = oldBody && renderBig._key === key ? oldBody.scrollTop : 0;
+  renderBig._key = key;
+  root.innerHTML = ""; root.classList.remove("hidden");
+  const box = el("div", "bigbox k-" + b.kind), head = el("div", "bighead"), body = el("div", "bigbody");
+  const dayTxt = (b.date === todayISO() ? "Today · " : "") + fromISO(b.date).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" });
+  const ttl = b.kind === "today" && b.date !== todayISO() ? "Day" : (BIG[b.kind] || b.kind);
+  head.append(el("span", "bigttl", ttl), el("span", "bigsub", b.kind === "status" ? "what needs you" : b.kind === "todo" ? "no day yet — a button or a drag puts one on the calendar" : b.kind === "today" ? dayTxt.replace("Today · ", "") + " · on the clock — drag a task onto a time" : dayTxt));
+  const x = el("button", "btn close", "✕ Close"); x.type = "button"; x.title = "Close (Esc)"; x.addEventListener("click", closeBig);
+  head.append(x);
+  box.append(head, body); root.append(box);   // attached first: the clock restores its own scroll place only once it is on screen
+  inBig = true;
+  try { drawBig(body, b); } finally { inBig = false; }
+  body.scrollTop = top;
+}
+function drawBig(body, b) {
+  const d = b.date, today = todayISO();
+  if (b.kind === "today") { body.classList.add("clock"); dayBoard(body, d); return; }   // drag a task onto a time, or Set time · Done · Push on each line
+  if (b.kind === "tasks") {
+    const cols = el("div", "bigcols"), L = el("div", "bigcol"), R = el("div", "bigcol");
+    const items = tasksOn(d), open = items.filter((t) => !isDone(t)), done = items.filter(isDone);
+    const s1 = card(L, `On this day · ${open.length} open`, { sub: "every button is out — nothing to open first" });
+    s1.append(dropBox(d));
+    if (!open.length) s1.append(el("div", "empty", items.length ? "Everything on this day is done." : "Nothing on this day yet."));
+    const grid = el("div", "biggrid"); open.forEach((t) => grid.append(itemCard(t, "big:" + t.id))); s1.append(grid);
+    if (done.length) { const s2 = card(L, `Done · ${done.length}`); done.forEach((t) => rowFor(s2, t, { at: "bigdone" })); }
+    const s3 = card(R, `To-do · ${unscheduled().length}`, { sub: "no day yet — pull one in" });
+    s3.append(dropBox(null));
+    todoList(s3, { key: "bigtodo", day: d });
+    cols.append(L, R); body.append(cols); return;
+  }
+  if (b.kind === "todo") {
+    const s0 = card(body, "Drop one in", { sub: "no day needed — it waits here until you place it" }); s0.append(dropBox(null));
+    const cols = el("div", "bigcols even");
+    [["work", "Work"], ["home", "Home"]].forEach(([bk, name]) => { const col = el("div", "bigcol"); const sec = card(col, name, { sub: "a button puts it on a day" }); const n = todoList(sec, { key: "bigtodo", only: bk }).length; sec.querySelector(".lab").firstChild.textContent = `${name} · ${n}`; cols.append(col); });
+    body.append(cols); return;
+  }
+  if (b.kind === "meetings") {
+    let any = false;
+    for (let i = 0; i < 8; i++) {
+      const dd = iso(addDays(fromISO(d), i)), ms = state.meetings.filter((m) => m.day === dd).sort((x, y) => (x.all_day === y.all_day ? x.start_at.localeCompare(y.start_at) : x.all_day ? -1 : 1));
+      if (!ms.length && i) continue;
+      any = any || ms.length > 0;
+      const sec = card(body, (dd === today ? "Today · " : "") + fromISO(dd).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" }), { sub: ms.length ? `${ms.length} on the calendar` : "" });
+      if (!ms.length) { sec.append(el("div", "empty", "No meetings this day.")); continue; }
+      if (!isWeekend(dd)) sec.append(loadLine(dd));
+      const box = el("div", "mtgs"); ms.forEach((m) => box.append(meetingCard(m))); sec.append(box);
+    }
+    const nHid = new Set(state.hiddenMeetings.map((m) => m.title)).size;
+    if (nHid) { const sec = card(body, "Hidden meetings", { sub: "ones you removed, and ones the organizer canceled" }); const h = el("div", "row link hid", `✕ ${nHid} hidden meeting series — see them / put one back →`); h.addEventListener("click", () => { state.big = null; openPanel("hiddenmtg"); }); sec.append(h); }
+    if (!any) body.append(el("div", "hint", "Nothing from Outlook in the next 7 days."));
+    return;
+  }
+  // status: the card itself, then the bills behind the count with Paid ✓ on every line
+  statusCard(body);
+  if (B.loaded) {
+    const late = pastDue(today), soon = dueWithin(today, 7).filter((o) => !late.includes(o));
+    if (late.length) { const sec = card(body, `!! Bills past due · ${late.length}`, { sub: `${money(amountOf(late))} — Paid ✓ marks one paid; Undo if you slip`, cls: "late" }); late.forEach((o) => sec.append(billRow(o, { at: "biglate" }))); }
+    if (soon.length) { const sec = card(body, `Bills due in the next 7 days · ${soon.length}`, { sub: money(amountOf(soon)) }); soon.forEach((o) => sec.append(billRow(o, { at: "bigsoon" }))); }
+  }
 }
 
 // ---------- voice (Web Speech API) ----------
@@ -3402,6 +3574,8 @@ function wire() {
   $("next-btn").addEventListener("click", () => shift(1));
   $("today-btn").addEventListener("click", () => { state.cursor = new Date(); state.mJump = iso(firstOfMonth(state.cursor)); render(); });
   $("add-btn").addEventListener("click", openAdd);
+  $("todo-btn")?.addEventListener("click", () => (state.panel === "unscheduled" ? closePanel() : openUnscheduled()));
+  $("big-root")?.addEventListener("mousedown", (e) => { if (e.target === e.currentTarget) closeBig(); });   // a click outside the big view closes it
   document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => phoneTab(b.dataset.tab)));
   $("balance-btn").addEventListener("click", () => {
     const s = weekStart(new Date()), mon = iso(addDays(s, 1)), fri = iso(addDays(s, 5));
@@ -3411,7 +3585,7 @@ function wire() {
   document.addEventListener("keydown", (e) => {
     const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName);
     if (e.key === "Escape") {   // one step back per press: popover → edit form → the open panel → any cards left open on the overview
-      if (popEl) closeQuickFix(); else if (state.editId) { state.editId = null; render(); } else if (state.panel) closePanel();
+      if (popEl) closeQuickFix(); else if (state.editId) { state.editId = null; render(); } else if (state.big) closeBig(); else if (state.panel) closePanel();
       else if (state.open.length || state.billOpenAt.length) { state.open = []; state.billOpenAt = []; render({ now: true }); }
     }
     if (e.key === "/" && !typing) { e.preventDefault(); $("quick-input").focus(); }

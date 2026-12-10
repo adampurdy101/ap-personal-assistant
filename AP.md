@@ -11,7 +11,7 @@ in the Supabase table `fm_rules`, not here. (The `fm_` table prefix is historica
 ## Pieces
 | Piece | Does | Lives |
 |---|---|---|
-| App | Panel left (Quick look · Next up · Status · Today · Meetings · Promises · Tasks), calendar right (Month/Week/Day · Work/Home/Both/$ Bills), Quick add, Tell Assistant, Add task, Balance week, Done log, Trash, Undo | `index.html`, `css/app.css`, `js/app.js`, `js/bills.js` → GitHub Pages |
+| App | Panel left (Quick look · Next up · To-do · Status · Today · Meetings · Promises · Tasks), calendar right (Month/Week/Day · Work/Home/Both/$ Bills), Quick add, Tell Assistant, Add task, Balance week, Done log, Trash, Undo | `index.html`, `css/app.css`, `js/app.js`, `js/bills.js` → GitHub Pages |
 | Bills | The bill ledger: `$ Bills` view, hover summary, Paid ✓, add/edit, accounts, alerts; a private iCalendar feed for Apple/Google Calendar | `js/bills.js` (data), `js/app.js` (UI), edge function `bills-ics` |
 | Brain | Instant filing and reshuffle from the mic / Tell Assistant / Balance week | Supabase edge function `ap-brain` (`supabase/functions/ap-brain`) |
 | Scheduled runs | "AP · morning plan" 5:30 a.m., "AP · end of day" 2:30 p.m., Mon–Fri | Claude scheduled tasks (read `fm_rules` for the rulebook) |
@@ -81,7 +81,7 @@ panel shows the `webcal://` link; it never appears in this repo.
 | status | `not_started` · `working` · `waiting` (+ `waiting_on`) · `done` (+ `done_at`) |
 | job | name from `fm_jobs` |
 | size | `15m` · `1h` · `half` · `full` (default `1h`) |
-| scheduled_date | the day it sits on. NULL = unscheduled (inbox) |
+| scheduled_date | the day it sits on. NULL = no day yet: it is in the To-do list |
 | target_date | would like it done by |
 | dropdead_date | must be done by; never schedule past it |
 | planned | true = penciled in from Tomorrow (dashed) |
@@ -89,7 +89,7 @@ panel shows the `webcal://` link; it never appears in this repo.
 | nag_hours | 0 = none; else nag every N hours until done |
 | confirmed | true once the owner himself set size + priority; false = guessed (the app shows "?") |
 | deleted_at | set = in the Trash (hidden everywhere, Put back restores it); NULL = live. Rows in the Trash past 30 days are deleted for good on the next app load |
-| carried, carried_from | how many times an unfinished task was carried forward to today, and the day it was first due on |
+| carried, carried_from | how many times an unfinished task slipped since the owner last placed it (3 = back to the To-do list), and the day it was first due on |
 | source | `app` · `quick` · `tomorrow` · `brain` · `claude` · `morning` · `eod` · `imported` · `gmail` |
 
 Every change the brain, the app controls or a scheduled run makes is logged in `fm_moves`
@@ -243,6 +243,23 @@ makes the next read or write fail, `.reads` counts loads. `window.AP` exposes `d
 - Panel label strips (`.sec .lab`) are 19 px (phone 17 px), were 10 px: the owner had to hunt for "Tasks" / "Meetings". Labels may wrap.
 - Today's month cell carries a solid 7 px red ring (4 px border + 3 px `box-shadow`, inside the 5 px grid gap), was a 3 px dashed border.
   The open day's blue line sits inside the ring (`.day.today.selected`). Week / Day / phone "today" outlines are solid too.
+
+## To-do list · slip rule · big work view (v61, Dec 10 2026)
+- **To-do list** = every open task with `scheduled_date` NULL, Work and Home together (`unscheduled()`; the old "Inbox", which stayed empty
+  because everything was forced onto a day). Ways in: Quick add with no day typed (`quickAdd`: a day typed, an open day panel or Day view =
+  that day; otherwise NULL), a drop box (`dropBox(null)`), the Assistant when no day was said, `→ To-do list` on any card.
+  Where it shows: the `#todo-btn` count in the top bar, a To-do card under Next up, the To-do panel (`state.panel = "unscheduled"`), the big view.
+  Each line (`todoRow`) carries Today · Tomorrow · ▦ Day · ⏱ Time · → Home/Work · ✓ Done and can be dragged onto a day or the clock.
+- **Slip rule** (`carryForward`, `SLIP_MAX = 3`): the 1st and 2nd time an open task is found on a past day it is carried to today (↻N).
+  The 3rd time it goes back to the To-do list marked `SLIPPED ×N` — unless it is urgent, promised to someone or has a drop-dead; those keep
+  riding on today. A move the owner makes himself (buttons, drag, Set time, the Assistant) sets `carried` back to 0. Nothing is carried while
+  the window is hidden, so a window left open no longer counts the days he was away.
+- **Big work view** (`state.big`, `openBig` / `renderBig` / `drawBig`, `#big-root`): a click on a panel label marked `.lab.zoom`
+  (Status · Today · Meetings · Tasks · To-do; Hours · Meetings · Tasks in a day panel) opens that card about two thirds of the screen,
+  bigger type. Tasks = every open task of the day with its buttons out + a drop box + the To-do list beside it; Today = the day clock
+  (`dayBoard`, shared with Day view); Meetings = 8 days of meeting cards; Status = the card + bills past due / due in 7 days with Paid ✓.
+  ✕ Close, Esc or a click outside closes it. Desktop only.
+- Next up prefers a work task on a work day between 7 and 4 (Both view).
 
 ## Stages
 1. Calendar, panel, quick add + mic, Add task, brain, undo — done
