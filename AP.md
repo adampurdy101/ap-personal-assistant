@@ -239,6 +239,11 @@ makes the next read or write fail, `.reads` counts loads. `window.AP` exposes `d
   enough to show its buttons ("nudge"). Done, a move, Esc and leaving the screen close cards. Bills follow the same rule
   (`state.billOpenAt`). Panel title bars are `position: sticky`.
 
+## Look v60 (Dec 10, 2026)
+- Panel label strips (`.sec .lab`) are 19 px (phone 17 px), were 10 px: the owner had to hunt for "Tasks" / "Meetings". Labels may wrap.
+- Today's month cell carries a solid 7 px red ring (4 px border + 3 px `box-shadow`, inside the 5 px grid gap), was a 3 px dashed border.
+  The open day's blue line sits inside the ring (`.day.today.selected`). Week / Day / phone "today" outlines are solid too.
+
 ## Stages
 1. Calendar, panel, quick add + mic, Add task, brain, undo — done
 2. Scheduled runs (morning, end of day) — done

@@ -209,11 +209,12 @@ body:not(.phone) :is(.panel, .tg, .dv-side, .dayview, .apal-stack, .tg-tray)::-w
 /* a past day with something still open: solid stamp, says how many — not just a different color */
 .day.past .stamp.open { background: var(--red); color: #fff; border-color: var(--rule); transform: none; letter-spacing: 1px; }
 .day.past .chip.is-done { opacity: .5; }
-.day.today { background: #fff; background-image: none; border: 3px dashed var(--red); padding: 2px 4px 13px; }
+.day.today { background: #fff; background-image: none; border: 4px solid var(--red); padding: 1px 3px 12px; box-shadow: 0 0 0 3px var(--red); z-index: 2; }   /* v60: a thick solid ring, 7 px — his eye goes straight to today */
 .day.off.today:not(.weekend) { background-color: var(--off-bg); background-image: var(--off-seal); background-repeat: no-repeat; background-position: center calc(100% - 8px); background-size: auto min(66%, 124px); }
 .day.today .num { color: var(--ink); }
-.today-tag { font-size: 9px; letter-spacing: 1.5px; margin-left: 6px; font-weight: 800; color: var(--red); }
+.today-tag { font-size: 11px; letter-spacing: 1.5px; margin-left: 6px; font-weight: 800; color: var(--red); }
 .day.selected { outline: 3px solid var(--blue); outline-offset: -3px; }
+.day.today.selected { outline-width: 2px; outline-offset: -6px; }   /* the open day's blue line sits inside the red ring, never over it */
 .day.drop { outline: 3px dashed var(--blue); outline-offset: -3px; }
 /* month divider: charcoal bar on top of a month's first week and left of its first day */
 .day.mstart { border-left: 7px solid var(--rule); }
@@ -224,11 +225,11 @@ body:not(.phone) :is(.panel, .tg, .dv-side, .dayview, .apal-stack, .tg-tray)::-w
 .cap { position: absolute; left: 6px; right: 6px; bottom: 5px; height: 7px; border: 1px solid var(--rule); border-radius: 4px; background: #fff; overflow: hidden; }
 .cap i { display: block; height: 100%; background: var(--tan-bar); }
 .cap.over i { background: var(--red); }
-.day.today .cap { left: 4px; right: 4px; bottom: 3px; }
+.day.today .cap { left: 3px; right: 3px; bottom: 2px; }
 /* drop-dead tag */
 .dd { position: absolute; top: -1px; right: -1px; background: var(--red); color: #fff; font-size: 9px; font-weight: 900; letter-spacing: 1px; padding: 2px 7px; border: 1.5px solid var(--rule); border-radius: 0 6px 0 6px; z-index: 3; line-height: 1.2; }
 .day.has-dd .num { padding-right: 30px; }
-.day.today .dd { top: -3px; right: -3px; }
+.day.today .dd { top: -4px; right: -4px; }
 
 /* ---------- week / day views ---------- */
 .week { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); grid-template-rows: 40px minmax(0, 1fr); gap: 5px; padding: 8px; }
@@ -240,9 +241,9 @@ body:not(.phone) :is(.panel, .tg, .dv-side, .dayview, .apal-stack, .tg-tray)::-w
 
 /* ---------- panel cards ---------- */
 .sec { border: 1px solid var(--rule); border-radius: 8px; margin: 5px 10px; padding: 0 0 7px; background: #fff; overflow: hidden; box-shadow: 1px 1px 0 rgba(0,0,0,.18); flex: none; }
-.sec .lab { background: var(--olive); padding: 5px 12px; margin: 0 0 5px; color: var(--ink); border-bottom: 1px solid var(--rule); font-size: 10px; letter-spacing: 1.4px; font-weight: 700; font-family: var(--cond); text-transform: uppercase; display: flex; align-items: center; gap: 6px; }
-.sec .lab small { font-weight: 400; letter-spacing: 0; text-transform: none; color: #666; font-family: "Inter", sans-serif; font-size: 11px; }
-.sec .lab .close { margin-left: auto; padding: 0 6px; font-size: 12px; }
+.sec .lab { background: var(--olive); padding: 7px 12px 6px; margin: 0 0 5px; color: var(--ink); border-bottom: 2px solid var(--rule); font-size: 19px; line-height: 1.15; letter-spacing: 1.1px; font-weight: 700; font-family: var(--cond); text-transform: uppercase; display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; }
+.sec .lab small { font-weight: 500; letter-spacing: 0; text-transform: none; color: #444; font-family: "Inter", sans-serif; font-size: 12.5px; }
+.sec .lab .close { margin-left: auto; padding: 2px 8px; font-size: 13px; }
 .sec .row { font-size: 13px; line-height: 1.35; padding: 4px 0; margin: 0 12px; border-bottom: 1px dotted #999; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sec .row.wrap { white-space: normal; }
 .sec.head { padding: 0; }
@@ -485,7 +486,7 @@ body.mini-only #mini-root { display: block; }
   #cal { display: none !important; }
   .panel { height: calc(100dvh - 52px - env(safe-area-inset-top) - 64px - env(safe-area-inset-bottom)); max-height: none; border-width: 2px; border-radius: 10px; -webkit-overflow-scrolling: touch; }
   .sec { margin: 6px 6px; border-radius: 8px; }
-  .sec .lab { font-size: 12px; padding: 7px 12px; }
+  .sec .lab { font-size: 17px; padding: 8px 12px 7px; }
   .sec .lab small { font-size: 12px; }
   .sec .lab .close { font-size: 14px; padding: 4px 10px; }
   .sec .row { font-size: 16px; line-height: 1.4; padding: 7px 0; }
@@ -544,7 +545,7 @@ body.mini-only #mini-root { display: block; }
   .pday.past.wk { background: var(--olive-2); }
   .pday.off:not(.past) { background: var(--off-bg); }   /* phone cards: gold only — the chips cover a seal here */
   .pday.off .mtg.off.holiday { background: #fff; }
-  .pday.today { border: 2.5px dashed var(--red); }
+  .pday.today { border: 4px solid var(--red); }
   .pd-head { display: flex; align-items: center; gap: 10px; padding: 8px 12px 6px; cursor: pointer; }
   .pd-num { font-size: 30px; font-weight: 900; line-height: 1; min-width: 40px; letter-spacing: -1px; }
   .pday.today .pd-num { color: var(--red); }
@@ -586,7 +587,7 @@ body.mini-only #mini-root { display: block; }
   .pm-cell.past { background: var(--olive); color: var(--ink-2); }
   .pm-cell.past.wk { background: var(--olive-2); }
   .pm-cell.off:not(.past) { background: var(--off-bg); }
-  .pm-cell.today { border: 2px dashed var(--red); }
+  .pm-cell.today { border: 3px solid var(--red); }
   .pm-cell .n { font-weight: 800; font-size: 15px; line-height: 1; }
   .pm-cell.today .n { color: var(--red); }
   .pm-cell .marks { display: flex; flex-wrap: wrap; gap: 2px; }
@@ -785,7 +786,7 @@ body.mini-only #mini-root { display: block; }
 .tg-tray.weekend { background: var(--tan-2); }
 .tg-tray.past.weekend { background: var(--olive-2); }
 .tg-tray.off:not(.past) { background: var(--off-bg); }
-.tg-tray.today { border: 2.5px dashed var(--red); background: #fff; }
+.tg-tray.today { border: 2.5px solid var(--red); background: #fff; }
 .tg-tray.off.today { background: var(--off-bg); }
 .tg-tray.drop { outline: 3px solid var(--blue); outline-offset: -3px; }
 .tg-tray.past .chip, .tg-tray.past .mtg { opacity: .75; }
@@ -815,7 +816,7 @@ body.mini-only #mini-root { display: block; }
 .tg-col.past.weekend { background-color: var(--olive-2); }
 .tg-col.past::before, .tg-col.weekend::before { background-image: repeating-linear-gradient(to bottom, #8f9b78 0, #8f9b78 1px, transparent 1px, transparent var(--rowh)); }
 .tg-col.off:not(.past) { background-color: var(--off-bg); background-image: var(--off-seal); background-repeat: no-repeat; background-position: center calc(var(--rowh) * 5.2); background-size: auto min(22%, 132px); }
-.tg-col.today { border: 3px dashed var(--red); box-shadow: none; background-color: #fff; }
+.tg-col.today { border: 3px solid var(--red); box-shadow: none; background-color: #fff; }
 .tg-col.off.today { background-color: var(--off-bg); }
 .tg-col.past .tgb { opacity: .78; }
 .tg-col.past:hover .tgb { opacity: 1; }
