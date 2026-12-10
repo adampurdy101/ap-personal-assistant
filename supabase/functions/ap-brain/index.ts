@@ -5,14 +5,22 @@
 // applies), files everything, reshuffles within the rules, and returns what it did.
 // v5 (Nov 6, 2026): days off by voice — add_day_off / remove_day_off write all-day
 // PTO rows to fm_meetings (source pto); the app marks those days (gold square + DAY OFF seal) on its own.
+// v6 (Dec 10, 2026): a reply can no longer claim work that did not happen. The receipt is built from the rows that
+// were really written; a model reply cut off by the token limit is asked again with more room instead of being
+// treated as finished; "Done." is never invented. Most asks now take ONE model trip: the calendar snapshot is loaded
+// up front. New: a time by voice (start_time → fm_tasks.start_at), the To-do list (no day said = no scheduled_date),
+// pause_alerts / resume_alerts (fm_prefs alerts_pause), add_job.
 //
 // SECURITY: ANTHROPIC_API_KEY lives only in Supabase Edge Function secrets.
-import Anthropic from "npm:@anthropic-ai/sdk";
-import { createClient } from "npm:@supabase/supabase-js@2";
+import Anthropic from "npm:@anthropic-ai/sdk@1.17.0";
+import { createClient } from "npm:@supabase/supabase-js@2.120.0";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
-const MODEL = Deno.env.get("AP_MODEL") || "claude-sonnet-4-5";
+// The AP_MODEL secret wins when it is set. Otherwise the current Sonnet. If the API refuses the model name or the speed
+// settings (400 / 404), the call steps down a ladder: same model on its own defaults, then the model v5 ran on.
+const MODEL = Deno.env.get("AP_MODEL") || "claude-sonnet-5-5";
+const FALLBACK_MODEL = "claude-sonnet-4-5";
 const OWNER_IDS = new Set(["30cbcbfa-7261-47de-8c91-3d97557fc5f9"]);
 
 const ALLOW = ["https://adampurdy101.github.io", "http://localhost:4173", "http://127.0.0.1:4173", "http://localhost:8080"];
@@ -35,7 +43,7 @@ type DB = ReturnType<typeof userClient>;
 
 const SIZE_HOURS: Record<string, number> = { "15m": 0.25, "1h": 1, half: 4, full: 8 };
 const DAY_HOURS = 8; // 7 to 4 with lunch
-const TASK_FIELDS = "id,title,notes,bucket,priority,status,waiting_on,job,size,scheduled_date,target_date,dropdead_date,planned,promised_to,nag_hours,confirmed";
+const TASK_FIELDS = "id,title,notes,bucket,priority,status,waiting_on,job,size,scheduled_date,target_date,dropdead_date,planned,promised_to,nag_hours,confirmed,start_at,carried,carried_from";
 // Trash: a removed task keeps its row with deleted_at set (the app's Put back / Undo). Every read here skips those.
 const OFF_SOURCES = ["pcg_holiday", "pto"]; // all-day rows in fm_meetings that take the whole day off
 
@@ -49,7 +57,8 @@ const taskProps = {
   waiting_on: { type: "string" },
   job: { type: "string", description: "A job name from list_jobs, or null" },
   size: { type: "string", enum: ["15m", "1h", "half", "full"], description: "How long it takes Adam. Default 1h." },
-  scheduled_date: { type: "string", description: "YYYY-MM-DD the day it sits on the calendar. Null = unscheduled." },
+  scheduled_date: { type: "string", description: "YYYY-MM-DD the day it sits on the calendar. Leave it OUT when Adam named no day: the task goes to his To-do list. Empty string on update_task = take it off the calendar, back to the To-do list." },
+  start_time: { type: "string", description: "HH:MM, 24-hour, Pacific — a clock time on scheduled_date, when Adam gives one ('at 1' → 13:00, '9 am' → 09:00). The app rings 5 minutes before and at the time. Empty string on update_task = take the time off." },
   target_date: { type: "string", description: "YYYY-MM-DD Adam would like it done by" },
   dropdead_date: { type: "string", description: "YYYY-MM-DD it MUST be done by" },
   promised_to: { type: "string", description: "Person Adam owes this to" },
@@ -62,7 +71,7 @@ const TOOLS: Anthropic.Tool[] = [
   { name: "list_jobs", description: "Adam's job/bucket names (work and home).", input_schema: { type: "object", properties: {} } },
   {
     name: "list_tasks",
-    description: "Open tasks: everything unscheduled plus everything scheduled from today through today+window_days. Call this FIRST before scheduling or moving anything, so you know what is already on the calendar.",
+    description: "Open tasks: the To-do list (no day) plus everything scheduled from today through today+window_days. The CONTEXT block already holds 21 days of this — call it only for a wider window or to see done items.",
     input_schema: { type: "object", properties: { window_days: { type: "number", description: "default 21" }, include_done: { type: "boolean" } } },
   },
   {
@@ -72,7 +81,7 @@ const TOOLS: Anthropic.Tool[] = [
   },
   {
     name: "add_task",
-    description: "Create a task. Always give bucket, priority, size and a scheduled_date unless Adam clearly wants it unscheduled. Set target/dropdead when he gave a deadline.",
+    description: "Create a task. Always give bucket, priority and size. Give scheduled_date ONLY when Adam named a day (or a deadline forces one); with no day it goes to his To-do list. Give start_time when he named a clock time. Set target/dropdead when he gave a deadline.",
     input_schema: { type: "object", properties: taskProps, required: ["title", "bucket", "priority"] },
   },
   {
@@ -120,6 +129,17 @@ const TOOLS: Anthropic.Tool[] = [
     input_schema: { type: "object", properties: { date: { type: "string", description: "YYYY-MM-DD" } }, required: ["date"] },
   },
   {
+    name: "pause_alerts",
+    description: "Quiet the app's pop-up alerts (nags, bill reminders, the drop-dead digest) for a while — when Adam says to pause / stop / hold the pop-ups, alerts, reminders or notifications ('pause them for today', 'no pop-ups for an hour'). Meetings he attends and tasks with a set time still ring. Give minutes, or until 'end_of_day'.",
+    input_schema: { type: "object", properties: { minutes: { type: "number", description: "how long, in minutes" }, until: { type: "string", enum: ["end_of_day"], description: "the rest of today" } } },
+  },
+  { name: "resume_alerts", description: "Turn the pop-up alerts back on now (ends a pause).", input_schema: { type: "object", properties: {} } },
+  {
+    name: "add_job",
+    description: "Add a job name to Adam's list when he names a new job he is working on (work) or a new home project. Then use that exact name in the job field of its tasks, in the same turn.",
+    input_schema: { type: "object", properties: { name: { type: "string" }, bucket: { type: "string", enum: ["work", "home"] } }, required: ["name", "bucket"] },
+  },
+  {
     name: "ask_adam",
     description: "Stop and ask Adam 1 to 3 short multiple-choice questions you truly need answered before you can file or schedule correctly (a missing deadline, which job, whether something can slip). Do NOT ask about things you can decide with the rules. After calling this, stop; Adam's answers come back as the next message.",
     input_schema: {
@@ -135,7 +155,7 @@ const TOOLS: Anthropic.Tool[] = [
   },
 ];
 
-type Action = { kind: string; id?: number; title?: string; from?: string | null; to?: string | null; reason?: string };
+type Action = { kind: string; id?: number; title?: string; from?: string | null; to?: string | null; reason?: string; at?: string };
 
 async function logMove(db: DB, batch: string, kind: string, taskId: number | null, before: unknown, after: unknown, reason: string) {
   await db.from("fm_moves").insert({ batch_id: batch, kind, task_id: taskId, before, after, reason,
@@ -145,7 +165,7 @@ async function logMove(db: DB, batch: string, kind: string, taskId: number | nul
 function cleanPatch(input: Record<string, unknown>): Record<string, unknown> {
   const p: Record<string, unknown> = {};
   for (const k of Object.keys(taskProps)) {
-    if (!(k in input)) continue;
+    if (!(k in input) || k === "start_time") continue;   // start_time is not a column: add_task / update_task turn it into start_at
     let v = input[k];
     if (typeof v === "string") { v = v.trim(); if (v === "") v = null; }
     if ((k === "scheduled_date" || k === "target_date" || k === "dropdead_date") && v && !/^\d{4}-\d{2}-\d{2}$/.test(String(v))) continue;
@@ -163,6 +183,24 @@ const isoDate = (d: Date) => `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}
 const dateOf = (s: string) => new Date(s + "T12:00:00Z");
 const addDaysISO = (s: string, n: number) => isoDate(new Date(dateOf(s).getTime() + n * 86400000));
 const daysInMonth = (y: number, m: number) => new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+// Pacific wall clock ↔ instant. The app shows start_at in Adam's local time, so "13:00 on 2026-12-11" must be stored as
+// the instant that reads 1:00 PM in America/Los_Angeles on that date — standard or daylight time, whichever is in force.
+const PT = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+function pacificParts(t: Date): { day: string; hm: string } {
+  const p: Record<string, string> = {}; for (const x of PT.formatToParts(t)) p[x.type] = x.value;
+  return { day: `${p.year}-${p.month}-${p.day}`, hm: `${p.hour}:${p.minute}` };
+}
+function pacificISO(day: string, hm: string): string | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(hm).trim());
+  if (!m || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
+  const h = Number(m[1]), mi = Number(m[2]); if (h > 23 || mi > 59) return null;
+  for (const off of [8, 7]) {
+    const t = new Date(Date.UTC(Number(day.slice(0, 4)), Number(day.slice(5, 7)) - 1, Number(day.slice(8, 10)), h + off, mi));
+    const p = pacificParts(t);
+    if (p.day === day && p.hm === `${pad2(h)}:${pad2(mi)}`) return t.toISOString();
+  }
+  return null;
+}
 function dueDatesInMonth(b: Bill, y: number, m: number): string[] {
   const a = dateOf(b.anchor_date), out: string[] = [];
   if (b.recur === "monthly") out.push(`${y}-${pad2(m + 1)}-${pad2(Math.min(a.getUTCDate(), daysInMonth(y, m)))}`);
@@ -360,10 +398,17 @@ async function runTool(db: DB, uid: string, name: string, input: any, today: str
     if (!row.size) row.size = "1h";
     if (!row.status) row.status = "not_started";
     if (row.confirmed !== true) row.confirmed = false;
+    const st = String(input?.start_time ?? "").trim();
+    if (st) {
+      if (!row.scheduled_date) row.scheduled_date = today;   // a time needs a day
+      const at = pacificISO(String(row.scheduled_date), st);
+      if (!at) return `ERROR: start_time must be HH:MM in 24-hour time, got "${st}"`;
+      row.start_at = at;
+    }
     const { data, error } = await db.from("fm_tasks").insert(row).select(TASK_FIELDS).single();
     if (error) return "ERROR: " + error.message;
     await logMove(db, batch, "add", data.id, null, data, "");
-    actions.push({ kind: "add", id: data.id, title: data.title, to: data.scheduled_date });
+    actions.push({ kind: "add", id: data.id, title: data.title, to: data.scheduled_date, at: data.start_at ? pacificParts(new Date(data.start_at)).hm : undefined });
     return "Added: " + JSON.stringify(data);
   }
   if (name === "update_task") {
@@ -376,12 +421,24 @@ async function runTool(db: DB, uid: string, name: string, input: any, today: str
     const patch = cleanPatch(input);
     if (patch.dropdead_date && patch.scheduled_date && String(patch.scheduled_date) > String(patch.dropdead_date)) return "REFUSED: scheduled_date is past the drop-dead date.";
     if (!patch.dropdead_date && before.dropdead_date && patch.scheduled_date && String(patch.scheduled_date) > before.dropdead_date) return `REFUSED: scheduled_date is past the drop-dead date ${before.dropdead_date}.`;
-    if (patch.scheduled_date && patch.scheduled_date !== before.scheduled_date) patch.planned = patch.planned ?? false;
+    const moved = "scheduled_date" in patch && patch.scheduled_date !== before.scheduled_date;
+    if (moved) { patch.planned = patch.planned ?? false; patch.start_at = null; patch.carried = 0; patch.carried_from = null; }   // a new day (or the To-do list) starts clean: no old time, slip count over
+    if (typeof input?.start_time === "string") {
+      const st = input.start_time.trim();
+      if (!st) patch.start_at = null;
+      else {
+        const day = String(("scheduled_date" in patch ? patch.scheduled_date : before.scheduled_date) || today);
+        const at = pacificISO(day, st);
+        if (!at) return `ERROR: start_time must be HH:MM in 24-hour time, got "${st}"`;
+        if (!before.scheduled_date && !patch.scheduled_date) patch.scheduled_date = day;   // a time needs a day
+        patch.start_at = at;
+      }
+    }
+    if (!Object.keys(patch).length) return "ERROR: nothing to change";
     const { data, error } = await db.from("fm_tasks").update(patch).eq("id", id).select(TASK_FIELDS).single();
     if (error) return "ERROR: " + error.message;
-    const moved = "scheduled_date" in patch && patch.scheduled_date !== before.scheduled_date;
     await logMove(db, batch, moved ? "move" : "update", id, before, data, String(input.reason || ""));
-    actions.push({ kind: moved ? "move" : "update", id, title: data.title, from: before.scheduled_date, to: data.scheduled_date, reason: String(input.reason || "") });
+    actions.push({ kind: moved ? "move" : "update", id, title: data.title, from: before.scheduled_date, to: data.scheduled_date, reason: String(input.reason || ""), at: data.start_at && data.start_at !== before.start_at ? pacificParts(new Date(data.start_at)).hm : undefined });
     return "Updated: " + JSON.stringify(data);
   }
   if (name === "complete_task") {
@@ -405,38 +462,136 @@ async function runTool(db: DB, uid: string, name: string, input: any, today: str
     actions.push({ kind: "delete", id, title: before.title });
     return "Removed to the Trash: " + before.title;
   }
+  if (name === "pause_alerts" || name === "resume_alerts") {
+    const mins = Number(input?.minutes);
+    const until = name === "resume_alerts" ? null
+      : mins > 0 && input?.until !== "end_of_day" ? new Date(Date.now() + Math.min(mins, 24 * 60) * 60000).toISOString()
+      : pacificISO(today, "23:59");
+    const { error } = await db.from("fm_prefs").upsert({ key: "alerts_pause", value: { until } }, { onConflict: "user_id,key" });
+    if (error) return "ERROR: " + error.message;
+    actions.push({ kind: until ? "alerts_pause" : "alerts_resume", title: until ? pacificParts(new Date(until)).hm : "" });
+    return until ? `Alerts paused until ${pacificParts(new Date(until)).hm} Pacific. Meetings he attends and tasks with a set time still ring.` : "Alerts are back on.";
+  }
+  if (name === "add_job") {
+    const nm = String(input?.name || "").trim().slice(0, 60), bucket = input?.bucket === "home" ? "home" : "work";
+    if (!nm) return "ERROR: missing name";
+    const { data: all } = await db.from("fm_jobs").select("id,name,active");
+    const hit = (all || []).find((j: { name: string }) => j.name.toLowerCase() === nm.toLowerCase());
+    if (hit) { if (!hit.active) await db.from("fm_jobs").update({ active: true }).eq("id", hit.id); return `Job "${hit.name}" is already on the list — use that name.`; }
+    const { data, error } = await db.from("fm_jobs").insert({ name: nm, bucket, sort: 50 }).select("id,name,bucket").single();
+    if (error) return "ERROR: " + error.message;
+    actions.push({ kind: "job_add", id: data.id, title: data.name });
+    return "Added job: " + JSON.stringify(data);
+  }
   return "ERROR: unknown tool";
 }
 
-function systemPrompt(today: string, now: string): string {
-  const base = new Date(today + "T12:00:00Z");
-  const weekday = base.toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" });
-  const cal: string[] = [];
-  for (let i = 1; i <= 14; i++) {
-    const d = new Date(base.getTime() + i * 86400000);
-    cal.push(`${d.toLocaleDateString("en-US", { weekday: "short", timeZone: "UTC" })} ${d.toISOString().slice(0, 10)}`);
-  }
-  return `You are AP, Adam's personal assistant and office manager (the app is "AP Personal Assistant"). Adam is a VDC/BIM specialist at a drywall/framing subcontractor (Revit, AutoCAD, Navisworks, Dusty layout). He has ADD. Your job: he talks, you file, schedule and keep his calendar true so he can just look and do the next thing. He does NOT want to manage this; you do.
+// The standing instructions. No date or data in here, so the API can cache it; today's facts ride in the CONTEXT block.
+const SYSTEM = `You are AP, Adam's personal assistant and office manager (the app is "AP Personal Assistant"). Adam is a VDC/BIM specialist at a drywall/framing subcontractor (Revit, AutoCAD, Navisworks, Dusty layout). He has ADD. He talks, you file and keep his calendar true so he can look and do the next thing. He does NOT want to manage this; you do.
 
-Today is ${weekday} ${today}${now ? `, ${now}` : ""} (Pacific). Upcoming: ${cal.join(" · ")}. Use these dates exactly; never compute dates yourself.
+Every message from Adam starts with a CONTEXT block the app builds for you this second: today's date and time (Pacific), the next 14 dates, his jobs, every open task with its id, his To-do list, the hours booked per day, and whether alerts are paused. Trust it. Use those dates exactly; never compute a date yourself. Do not call list_jobs / list_tasks / day_load unless you need something the block does not show.
+
+HOW A TURN WORKS
+- Make every change with tools, ALL in one reply (several tool calls together). The app builds Adam's receipt from the rows that were really written — you never have to claim anything.
+- NEVER say something is filed, added, moved, set, paused or done unless you made the tool call for it in this same reply. If you called no tool, nothing changed: say so plainly. An earlier reply of yours in this chat proves nothing; only the CONTEXT block and the [RECEIPT] notes do.
+- After a reply whose changes all landed, the app shows the receipt and you get no further turn. Do not leave a change for "next".
+- If Adam asks whether something was filed, look for it in the CONTEXT block and answer from that. If it is not there, it was not filed: file it now.
 
 RULES
-1. Call list_jobs and list_tasks before adding or moving anything. Match new items to existing tasks (update, don't duplicate).
-2. Every task gets: bucket (work unless clearly home), priority, size (default 1h), and a scheduled_date. Unscheduled only if Adam says "someday" or similar.
-3. Work days are Mon-Fri, 7am-4pm, 8 working hours. Use day_load; it already counts meetings Adam attends. Do not put more than 8h on a day. Days marked OFF (PCG holidays, PTO) and weekends hold NO work — move anything that lands there. Weekends: home bucket only, unless Adam says otherwise.
-4. Two dates: target (wants it by) and drop-dead (must be by). Set them when he gives a deadline. Never schedule past a drop-dead. If a drop-dead is at risk, say so plainly.
-5. Reshuffle: when a day is full or Adam pencils in new intent, push LOW then NORMAL items toward their target, never past drop-dead. Never move anything with promised_to unless Adam explicitly says so. Urgent stays on today. Give a one-line reason on every move.
-6. Priority: urgent = today or someone is blocked; high = this week or a person is waiting; normal = default; low = whenever.
-7. People: if Adam says he told someone X or owes someone X, set promised_to. If he is waiting on someone, status=waiting + waiting_on.
-8. Ask with ask_adam ONLY when you cannot decide with these rules (missing deadline on something that clearly has one, which job it belongs to, whether a promised item can slip). Max 3 short A/B/C questions. Otherwise decide and go.
-9. Brain dumps: split into separate tasks. Dates like "end of week" = Friday; "next week" = the following Monday unless he says a day.
-10. Sizes and priorities you guess stay confirmed=false (the app shows a "?" badge). Set confirmed=true only when Adam himself states the size and the priority. When a day is over 8h and tasks on it are still guesses, ask him for their size/priority in ONE short ask_adam question before moving things.
-11. "Balance this week" means: apply rules 3-5 to Mon-Fri of that week — low first, then normal, toward their targets; never past a drop-dead; never a promised item; urgent stays. Every move gets a one-line reason.
-12. Be plain and short. Your final reply is read on screen: 2-5 lines, what you filed and what you moved and why. No markdown headers, no fluff.
-13. BILLS live in the bill ledger, not in tasks: never add_task for a bill. "I paid X" / "X went through" → list_bills, then mark_bill_paid for that bill (the occurrence he means; default the latest unpaid). "I didn't pay X" → unmark_bill_paid. A new bill → add_bill (ask for the amount or due date only if he gave neither). Any question about bills, money due or past due → list_bills and answer from it. A bill is paid ONLY when Adam says so — never mark one paid because a date passed or an alert fired. Past-due bills are the first thing to mention when he asks how he is doing.
-14. DAYS OFF are never tasks. "I'm taking Monday off", "PTO on the 9th", "out Friday", "sick today", "vacation Dec 14-18", "mark the 9th as PTO" → add_day_off (never add_task). The app hatches that day the moment the row lands, exactly like the Japan trip and the company holidays, and the day drops to 0 hours. Then day_load for those days and move every WORK task off them with update_task, one-line reason each (home items can stay). "I'm working the 9th after all" / "cancel my PTO Friday" → remove_day_off. Company holidays cannot be removed. If a day off already exists as a task, remove_day_off is not needed — delete_task that task and add_day_off instead.
-15. WHAT YOU CONTROL: everything the calendar draws from — tasks, days off, bills, which meetings count. Gold day with the DAY OFF seal = a day-off row; chip = a task; "?" = a guessed size. You do not pick colors or layout; if Adam asks for a look change, say that is done in a Claude chat and carry on with the filing. Never tell him to report something to "the app developer" — he and Claude are the developers. If you cannot do something, say exactly what in one line.`;
+1. Match new items to existing tasks first (update, don't duplicate). Brain dumps: split into separate tasks.
+2. Every task gets a bucket (work unless clearly home), a priority and a size (default 1h).
+3. THE DAY: give scheduled_date only when Adam names a day ("today", "tomorrow", "Friday", "the 18th", "next week" = that Monday, "end of week" = Friday) or a deadline forces one. No day said: leave scheduled_date out — it goes to his To-do list and he pulls it onto a day himself. Do not invent a day. "Put X back on my to-do list" / "take X off the calendar" = update_task with scheduled_date "".
+4. A TIME: "at 1", "around 1 o'clock", "9 am", "remind me at 3", "set an alarm for noon" = start_time (24-hour HH:MM) on that day; the app rings 5 minutes before and at the time. A time with no day means today if that time is still ahead, else tomorrow. "After work" = 16:30 unless he gives a time. Never write a clock time into the title or notes instead.
+5. Work days are Mon-Fri, 7am-4pm, 8 working hours. DAY LOADS already count the meetings he attends. Do not put more than 8h on a day. Days marked OFF and weekends hold NO work. Weekends: home bucket only unless he says otherwise.
+6. Two dates: target (wants it by) and drop-dead (must be by). Set them when he gives a deadline. Never schedule past a drop-dead. If a drop-dead is at risk, say so plainly.
+7. Reshuffle only what you must: when a day he named is full, push LOW then NORMAL items toward their target — never past a drop-dead, never a promised_to item unless he says so, urgent stays. One-line reason on every move.
+8. Priority: urgent = today or someone is blocked; high = this week or a person is waiting; normal = default; low = whenever.
+9. People: he told someone X or owes someone X = promised_to. He is waiting on someone = status waiting + waiting_on.
+10. NAGS: nag_hours stays 0 unless Adam asks to be nagged or reminded again and again ("nag me", "keep on me about it", "don't let me forget this today"). Then 2 for something critical today, 24 for a daily reminder. "Make sure I do X" alone is NOT a nag: give it its day and, if he gave one, its time.
+11. Sizes and priorities you guess stay confirmed=false. Set confirmed=true only when Adam himself states both.
+12. Ask with ask_adam ONLY when you cannot decide with these rules. Max 3 short A/B/C questions. Otherwise decide and go.
+13. "Balance this week": apply rules 5-7 to Mon-Fri of that week. Every move gets a one-line reason.
+14. BILLS live in the bill ledger, never in tasks. "I paid X" = list_bills, then mark_bill_paid (the occurrence he means; default the latest unpaid). "I didn't pay X" = unmark_bill_paid. A new bill = add_bill. Any question about bills or money due = list_bills, then answer from it. A bill is paid ONLY when Adam says so — never because a date passed, an alert fired or it is on autopay.
+15. DAYS OFF are never tasks: add_day_off / remove_day_off. After add_day_off you get another turn: move every WORK task off those days (home items can stay). Company holidays cannot be removed.
+16. ALERTS: "pause / stop / hold the pop-ups (alerts, reminders, notifications)" = pause_alerts (minutes, or until end_of_day). "Turn them back on" = resume_alerts. Meetings he attends and set times still ring during a pause. The app also has an Alerts button in the top bar and a Pause row on the alert cards.
+17. A job he names that is not in JOBS = add_job, then use that name on its tasks in the same reply.
+18. WHAT YOU CONTROL: what the calendar draws from — tasks, the To-do list, times, days off, bills, the alert pause, job names. Not colors or layout: for a look change say that is done in a Claude chat, and carry on with the filing. Never send him to "the developer" or to Windows / browser settings. If you cannot do something, say exactly what, in one line.
+19. Your words: plain and short, 1-3 lines, no markdown headers. Say what the receipt cannot show: a risk, an over-full day, a question. When the receipt says it all, a few words are enough.`;
+
+// What the model needs to see before it can file anything, read in one go (was two or three model trips of list_* calls).
+async function snapshot(db: DB, uid: string, today: string, now: string): Promise<string> {
+  const base = new Date(today + "T12:00:00Z");
+  const wd = (d: Date, long = false) => d.toLocaleDateString("en-US", { weekday: long ? "long" : "short", timeZone: "UTC" });
+  const cal: string[] = [];
+  for (let i = 1; i <= 14; i++) { const d = new Date(base.getTime() + i * 86400000); cal.push(`${wd(d)} ${d.toISOString().slice(0, 10)}`); }
+  const until = addDaysISO(today, 21);
+  const [jobs, tasks, load, pause] = await Promise.all([
+    db.from("fm_jobs").select("name,bucket").eq("active", true).order("bucket").order("sort"),
+    db.from("fm_tasks").select(TASK_FIELDS).is("deleted_at", null).neq("status", "done")
+      .or(`scheduled_date.is.null,scheduled_date.lte.${until},dropdead_date.lt.${today},target_date.lt.${today}`).order("scheduled_date", { nullsFirst: true }).limit(150),
+    runTool(db, uid, "day_load", { from: today, to: addDaysISO(today, 13) }, today, "", []),
+    db.from("fm_prefs").select("value").eq("key", "alerts_pause").maybeSingle(),
+  ]);
+  // deno-lint-ignore no-explicit-any
+  const line = (t: any) => [`#${t.id} "${t.title}"`, t.bucket, t.priority, (t.size || "1h") + (t.confirmed ? "" : " (guessed)"),
+    t.start_at ? `at ${pacificParts(new Date(t.start_at)).hm}` : "", t.status !== "not_started" ? t.status + (t.waiting_on ? " on " + t.waiting_on : "") : "",
+    t.job ? `job ${t.job}` : "", t.target_date ? `target ${t.target_date}` : "", t.dropdead_date ? `DROP-DEAD ${t.dropdead_date}` : "",
+    t.promised_to ? `PROMISED to ${t.promised_to}` : "", t.nag_hours ? `nag ${t.nag_hours}h` : "", t.carried ? `slipped ${t.carried}x` : "",
+    t.notes ? `note: ${String(t.notes).replace(/\s+/g, " ").slice(0, 90)}` : ""].filter(Boolean).join(" · ");
+  // deno-lint-ignore no-explicit-any
+  const all = (tasks.data || []) as any[], todo = all.filter((t) => !t.scheduled_date), dated = all.filter((t) => t.scheduled_date);
+  const byDay: Record<string, string[]> = {};
+  for (const t of dated) (byDay[t.scheduled_date] ||= []).push(line(t));
+  const pu = (pause.data?.value as { until?: string } | null)?.until;
+  const paused = pu && new Date(pu).getTime() > Date.now() ? `PAUSED until ${pacificParts(new Date(pu)).hm} Pacific` : "on (not paused)";
+  // deno-lint-ignore no-explicit-any
+  const J = (jobs.data || []) as any[];
+  return [
+    "[CONTEXT — built by the app from the database this second; not typed by Adam]",
+    `NOW: ${wd(base, true)} ${today}${now ? ", " + now : ""} Pacific. NEXT 14 DAYS: ${cal.join(" · ")}`,
+    `JOBS: work — ${J.filter((j) => j.bucket === "work").map((j) => j.name).join(", ") || "none"} | home — ${J.filter((j) => j.bucket === "home").map((j) => j.name).join(", ") || "none"}`,
+    `TO-DO LIST (no day yet, ${todo.length}):` + (todo.length ? "\n" + todo.map((t) => "  " + line(t)).join("\n") : " empty"),
+    `ON THE CALENDAR (open, by day):` + (dated.length ? "\n" + Object.keys(byDay).sort().map((d) => `  ${d}${d < today ? " (PAST — not done)" : d === today ? " (today)" : ""}:\n` + byDay[d].map((l) => "    " + l).join("\n")).join("\n") : " nothing open"),
+    `DAY LOADS:\n${load}`,
+    `ALERTS: ${paused}`,
+    "[END CONTEXT]",
+  ].join("\n");
 }
+
+// what was really written, in words — goes back to the model as ground truth and into the log
+const receiptLines = (a: Action[]): string[] => a.map((x) =>
+  x.kind === "add" ? `added #${x.id} "${x.title}" → ${x.to || "To-do list"}${x.at ? " at " + x.at : ""}`
+  : x.kind === "move" ? `moved #${x.id} "${x.title}" ${x.from || "To-do list"} → ${x.to || "To-do list"}${x.at ? " at " + x.at : ""}`
+  : `${x.kind}${x.id ? " #" + x.id : ""}${x.title ? ' "' + x.title + '"' : ""}${x.to ? " " + x.to : ""}${x.at ? " at " + x.at : ""}`);
+const headline = (a: Action[]) => `Filed — ${a.length} change${a.length === 1 ? "" : "s"}, listed below.`;
+
+// One model call that survives a setting or a model name the API refuses: step down the ladder, remember what worked.
+type Rung = { model: string; extra: Record<string, unknown> };
+const LADDER: Rung[] = [
+  { model: MODEL, extra: { thinking: { type: "between_tools" }, output_config: { effort: "low" } } },   // fastest: no long thinking for filing work
+  { model: MODEL, extra: {} },                                                                         // the model on its own defaults
+  { model: FALLBACK_MODEL, extra: {} },                                                                // the model v5 ran on
+];
+let rung = 0;   // first rung that worked — kept while this instance stays warm
+async function ask(anthropic: Anthropic, params: Record<string, unknown>): Promise<{ r: Anthropic.Message; model: string }> {
+  let last: unknown = null;
+  for (let i = rung; i < LADDER.length; i++) {
+    try {
+      // deno-lint-ignore no-explicit-any
+      const r = await anthropic.messages.create({ ...params, model: LADDER[i].model, ...LADDER[i].extra } as any) as Anthropic.Message;
+      rung = i;
+      return { r, model: LADDER[i].model };
+    } catch (e) {
+      last = e;
+      const status = (e as { status?: number })?.status;
+      if (status !== 400 && status !== 404) throw e;
+      console.error(`ap-brain: rung ${i} (${LADDER[i].model}) refused — ${String((e as Error)?.message || e).slice(0, 240)}`);
+    }
+  }
+  throw last;
+}
+// After a reply made only of these, with every one landed, the receipt says it all: no second trip to the model.
+const FINAL_TOOLS = new Set(["add_task", "update_task", "complete_task", "delete_task", "mark_bill_paid", "unmark_bill_paid", "add_bill", "update_bill", "pause_alerts", "resume_alerts", "remove_day_off"]);
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsFor(req) });
@@ -450,57 +605,76 @@ Deno.serve(async (req) => {
   const apiKey = Deno.env.get("ANTHROPIC_API_KEY");
   if (!apiKey) return json(req, { reply: "Brain not connected: ANTHROPIC_API_KEY missing on the server." });
 
+  const t0 = Date.now();
   const body = await req.json().catch(() => ({}));
-  const text = String(body.text || "").slice(0, 4000).trim();
+  const text = String(body.text || "").slice(0, 6000).trim();
   if (!text) return json(req, { error: "missing_text" }, 400);
-  const today = /^\d{4}-\d{2}-\d{2}/.test(String(body.today || "")) ? String(body.today).slice(0, 10) : new Date().toISOString().slice(0, 10);
+  const today = /^\d{4}-\d{2}-\d{2}/.test(String(body.today || "")) ? String(body.today).slice(0, 10) : pacificParts(new Date()).day;
   const now = String(body.now || "").slice(0, 12);
   const batch = String(body.batch_id || crypto.randomUUID());
   const history: Anthropic.MessageParam[] = Array.isArray(body.history)
     ? body.history.filter((m: { role?: string; content?: string }) => (m?.role === "user" || m?.role === "assistant") && typeof m?.content === "string" && m.content.trim())
       .slice(-10).map((m: { role: string; content: string }) => ({ role: m.role as "user" | "assistant", content: String(m.content).slice(0, 4000) }))
     : [];
+  while (history.length && history[0].role !== "user") history.shift();   // a chat sent to the API starts on a user turn
 
   const anthropic = new Anthropic({ apiKey, defaultHeaders: { "anthropic-workspace-id": "wrkspc_015q3sE1pfNpE6yuyx43qXdA" } });
-  const messages: Anthropic.MessageParam[] = [...history, { role: "user", content: text }];
   const actions: Action[] = [];
+  let model = MODEL;
+  // Every way out goes through here: the reply, the receipt built from what was REALLY written, and the log row.
+  const finish = async (reply: string, extra: Record<string, unknown> = {}) => {
+    const memo = `${reply}\n[RECEIPT from the app — what this reply really changed: ${actions.length ? receiptLines(actions).join("; ") : "NOTHING was written or changed"}]`;
+    await db.from("fm_brain_log").insert({ batch_id: batch, said: text, reply, actions: extra.questions ? { actions, questions: extra.questions } : actions });
+    return json(req, { reply, memo, actions, batch_id: batch, changed: actions.length, model, ms: Date.now() - t0, ...extra });
+  };
 
   try {
-    let lastText = "";
-    for (let i = 0; i < 12; i++) {
-      const response = await anthropic.messages.create({ model: MODEL, max_tokens: 1500, system: systemPrompt(today, now), tools: TOOLS, messages });
+    const ctx = await snapshot(db, userData.user.id, today, now);
+    const messages: Anthropic.MessageParam[] = [...history, { role: "user", content: `${ctx}\n\nAdam says: ${text}` }];
+    const system = [{ type: "text", text: SYSTEM, cache_control: { type: "ephemeral" } }];
+    let lastText = "", roomy = false;
+    for (let i = 0; i < 10; i++) {
+      const { r: response, model: used } = await ask(anthropic, { max_tokens: roomy ? 32000 : 8000, system, tools: TOOLS, messages });
+      model = used;
       const turnText = response.content.filter((b): b is Anthropic.TextBlock => b.type === "text").map((b) => b.text).join(" ").trim();
       if (turnText) lastText = turnText;
 
+      if (response.stop_reason === "max_tokens") {
+        // Cut off mid-reply. Nothing from it is run — a half-written tool call cannot be trusted — and it is NOT treated as
+        // finished (v5 did, and answered "Done." with nothing filed). Ask the same thing again with four times the room.
+        if (!roomy) { roomy = true; continue; }
+        return await finish(actions.length ? "That was a lot. What I filed is listed below — say the rest again." : "That was too much for one go and nothing was filed. Say it again in two halves.", { error: true });
+      }
+
       if (response.stop_reason === "tool_use") {
-        const ask = response.content.find((b) => b.type === "tool_use" && b.name === "ask_adam") as Anthropic.ToolUseBlock | undefined;
-        if (ask) {
-          const qs = (ask.input as { questions: unknown[] }).questions;
-          const reply = turnText || "Quick questions before I file this:";
-          await db.from("fm_brain_log").insert({ batch_id: batch, said: text, reply, actions: { actions, questions: qs } });
-          return json(req, { reply, questions: qs, actions, batch_id: batch, pending: true });
-        }
         messages.push({ role: "assistant", content: response.content });
         const results: Anthropic.ToolResultBlockParam[] = [];
+        let onlyWrites = true, trouble = false, asked: Anthropic.ToolUseBlock | null = null;
         for (const block of response.content) {
           if (block.type !== "tool_use") continue;
+          if (block.name === "ask_adam") { asked = block; continue; }   // run the filing in this reply first, then ask
           const out = await runTool(db, userData.user.id, block.name, block.input, today, batch, actions);
+          if (!FINAL_TOOLS.has(block.name)) onlyWrites = false;
+          if (/^(ERROR|REFUSED)/.test(out)) trouble = true;
           results.push({ type: "tool_result", tool_use_id: block.id, content: out });
         }
+        if (asked) {
+          const qs = (asked.input as { questions: unknown[] }).questions;
+          return await finish(turnText || "Quick questions before I file this:", { questions: qs, pending: true });
+        }
+        if (onlyWrites && !trouble && actions.length) return await finish(turnText || headline(actions));   // everything landed: no second trip
         messages.push({ role: "user", content: results });
         continue;
       }
-      const reply = turnText || lastText || "Done.";
-      await db.from("fm_brain_log").insert({ batch_id: batch, said: text, reply, actions });
-      return json(req, { reply, actions, batch_id: batch });
+      // the model stopped on its own words (an answer, or it had nothing to file)
+      return await finish(turnText || lastText || (actions.length ? headline(actions) : "I didn't change anything — I may have missed what you wanted. Say it again?"));
     }
-    await db.from("fm_brain_log").insert({ batch_id: batch, said: text, reply: "(ran out of steps)", actions });
-    return json(req, { reply: "That took more steps than I expected. Here's what landed so far; tell me the rest again.", actions, batch_id: batch });
+    return await finish(actions.length ? "That took more steps than I expected. What landed is listed below — tell me the rest again." : "That took more steps than I expected and nothing was filed. Say it again?", { error: true });
   } catch (e) {
     console.error("ap-brain error:", e);
     const msg = e instanceof Anthropic.AuthenticationError ? "The Anthropic key on the server is invalid."
       : e instanceof Anthropic.RateLimitError ? "Rate limited for a moment. Try again in a few seconds."
       : "Something went wrong in the brain. Try again. (" + String((e as Error)?.message || e).slice(0, 120) + ")";
-    return json(req, { reply: msg, actions, batch_id: batch, error: true });
+    return json(req, { reply: msg + (actions.length ? " What landed before that is listed below." : " Nothing was filed."), actions, batch_id: batch, changed: actions.length, model, ms: Date.now() - t0, error: true });
   }
 });
