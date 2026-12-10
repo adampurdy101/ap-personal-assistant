@@ -88,10 +88,12 @@ export const occOn = (dISO) => occurrencesBetween(dISO, dISO);
 // ---------- paid / late / soon ----------
 export const paymentFor = (bill, due) => B.payments.find((p) => p.bill_id === bill.id && p.due_date === due) || null;
 export const isPaid = (bill, due) => !!paymentFor(bill, due);
-// paid · late · today · soon (inside the bill's remind window) · open — shape + wording in the UI, never color alone
+// paid · late · auto · today · soon (inside the bill's remind window) · open — shape + wording in the UI, never color alone.
+// v62 — "auto": a bill marked Autopay whose date has passed and that he has not confirmed yet. It charges itself, so it is
+// NOT past due and does not nag; it is still not paid until he says so (Paid ✓). By-hand bills go "late" and nag as before.
 export function statusOf(bill, due, today) {
   if (isPaid(bill, due)) return "paid";
-  if (due < today) return "late";
+  if (due < today) return bill.autopay ? "auto" : "late";
   if (due === today) return "today";
   if (daysBetween(today, due) <= (bill.remind_days ?? 2)) return "soon";
   return "open";
@@ -100,12 +102,13 @@ export const daysLate = (due, today) => Math.max(0, daysBetween(due, today));
 
 export function monthStats(y, m, today) {
   const occ = occurrencesInMonth(y, m);
-  const s = { total: 0, paid: 0, left: 0, nTotal: occ.length, nPaid: 0, late: [], soon: [], open: [], paidList: [] };
+  const s = { total: 0, paid: 0, left: 0, nTotal: occ.length, nPaid: 0, late: [], auto: [], soon: [], open: [], paidList: [] };
   for (const o of occ) {
     s.total += o.bill.amount;
     const st = statusOf(o.bill, o.due, today);
     if (st === "paid") { s.paid += o.bill.amount; s.nPaid++; s.paidList.push(o); }
     else if (st === "late") s.late.push(o);
+    else if (st === "auto") s.auto.push(o);
     else if (st === "today" || st === "soon") s.soon.push(o);
     else s.open.push(o);
   }
@@ -116,7 +119,12 @@ export function monthStats(y, m, today) {
 // unpaid and past due, looking back `lookback` days (a bill missed 2 months ago still shows; older is history)
 export function pastDue(today, lookback = 75) {
   const from = isoOf(addDays(fromISO(today), -lookback)), to = isoOf(addDays(fromISO(today), -1));
-  return occurrencesBetween(from, to).filter((o) => !isPaid(o.bill, o.due)).sort((p, q) => p.due.localeCompare(q.due));
+  return occurrencesBetween(from, to).filter((o) => !isPaid(o.bill, o.due) && !o.bill.autopay).sort((p, q) => p.due.localeCompare(q.due));
+}
+// autopay bills whose date has passed and that are not confirmed yet — a quiet list, never an alarm
+export function autoOpen(today, lookback = 45) {
+  const from = isoOf(addDays(fromISO(today), -lookback)), to = isoOf(addDays(fromISO(today), -1));
+  return occurrencesBetween(from, to).filter((o) => !isPaid(o.bill, o.due) && o.bill.autopay).sort((p, q) => p.due.localeCompare(q.due));
 }
 export function dueWithin(today, days) {
   return occurrencesBetween(today, isoOf(addDays(fromISO(today), days))).filter((o) => !isPaid(o.bill, o.due));

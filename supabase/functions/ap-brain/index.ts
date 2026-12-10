@@ -293,11 +293,13 @@ async function runTool(db: DB, uid: string, name: string, input: any, today: str
     const [y, m] = ym.split("-").map(Number);
     const monthOcc = occurrencesBetween(bills, `${ym}-01`, `${ym}-${pad2(daysInMonth(y, m - 1))}`);
     const total = monthOcc.reduce((s, o) => s + o.bill.amount, 0), paidSum = monthOcc.filter((o) => paid(o.bill, o.due)).reduce((s, o) => s + o.bill.amount, 0);
-    const late = occurrencesBetween(bills, addDaysISO(today, -75), addDaysISO(today, -1)).filter((o) => !paid(o.bill, o.due));
+    const before = occurrencesBetween(bills, addDaysISO(today, -75), addDaysISO(today, -1)).filter((o) => !paid(o.bill, o.due));
+    const late = before.filter((o) => !o.bill.autopay), auto = before.filter((o) => o.bill.autopay && o.due >= addDaysISO(today, -45));   // autopay charges itself: not past due, just not confirmed yet
     const soon = occurrencesBetween(bills, today, addDaysISO(today, 14)).filter((o) => !paid(o.bill, o.due));
     const line = (o: { bill: Bill; due: string }) => `#${o.bill.id} ${o.bill.name} ${money(o.bill.amount)} due ${o.due}${o.bill.autopay ? " (autopay)" : ""}${acctLabel(accts, o.bill.account_id) ? " from " + acctLabel(accts, o.bill.account_id) : ""}`;
     const out = [`MONTH ${ym}: ${money(total - paidSum)} left of ${money(total)} · ${monthOcc.filter((o) => paid(o.bill, o.due)).length} of ${monthOcc.length} paid`];
     out.push(late.length ? `PAST DUE (${late.length}, ${money(late.reduce((s, o) => s + o.bill.amount, 0))}): ` + late.map((o) => line(o) + ` — ${Math.round((dateOf(today).getTime() - dateOf(o.due).getTime()) / 86400000)} days late`).join("; ") : "PAST DUE: none");
+    if (auto.length) out.push(`AUTO-CHARGED, NOT CONFIRMED (${auto.length}) — these pay themselves; NOT past due, do not nag; mark one paid only when Adam says it went through: ` + auto.map(line).join("; "));
     out.push(soon.length ? `DUE NEXT 14 DAYS: ` + soon.map(line).join("; ") : "DUE NEXT 14 DAYS: none");
     out.push(`ALL BILLS: ` + bills.map((b) => `#${b.id} ${b.name} ${money(b.amount)} ${b.recur} (day ${Number(b.anchor_date.slice(8, 10))})`).join("; "));
     return out.join("\n");

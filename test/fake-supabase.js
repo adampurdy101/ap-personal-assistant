@@ -112,6 +112,13 @@ class Builder {
 const session = { access_token: "fake-jwt", user: { id: OWNER, email: "adam@example.test" } };
 export const db = {
   from: (table) => new Builder(table),
+  // fm_stamp: "has anything changed?" in one small answer. Off unless a check turns it on (window.__FAKE.stamp = true) — then it
+  // answers like the real function would: the same text until any row in any table changes. window.__FAKE.stamps counts the asks.
+  rpc: async (name) => {
+    if (name !== "fm_stamp" || !window.__FAKE.stamp) return { data: null, error: { message: "function not found" } };
+    window.__FAKE.stamps = (window.__FAKE.stamps || 0) + 1;
+    return { data: JSON.stringify(tables).length + ":" + JSON.stringify(tables).split("").reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 7), error: null };
+  },
   auth: {
     getSession: async () => ({ data: { session }, error: null }),
     onAuthStateChange: (cb) => { setTimeout(() => cb("SIGNED_IN", session), 0); return { data: { subscription: { unsubscribe() {} } } }; },

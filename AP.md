@@ -51,8 +51,9 @@ Tables (RLS owner-only, in the `supabase_realtime` publication, `updated_at` tou
 - `fm_prefs` — `(user_id, key) → value jsonb`; key `bills_feed_token` holds the private feed token (kept from the old app so the
   existing Apple Calendar subscription keeps working).
 
-Status of an occurrence (`js/bills.js` `statusOf`): `paid` · `late` (due before today, unpaid) · `today` · `soon` (inside
-`remind_days`) · `open`. Past due looks back 75 days. Every state is shape + wording, never color alone
+Status of an occurrence (`js/bills.js` `statusOf`): `paid` · `late` (due before today, unpaid, paid by hand) · `auto` (v62: due before
+today, unpaid, `autopay` = true — see "Alerts, bills and the light check (v62)") · `today` · `soon` (inside
+`remind_days`) · `open`. Past due looks back 75 days and never includes an `autopay` bill. Every state is shape + wording, never color alone
 (dashed red + LATE tag, red + DUE tag, faded + ✓).
 
 In the app: the `$ Bills` button in the bucket segment carries a red `N LATE` badge; hovering it shows the summary
@@ -150,8 +151,26 @@ and "why did this move" both have an answer. App batches are `app-<date>`.
 for bills `list_bills` (past due first), `mark_bill_paid`, `unmark_bill_paid`, `add_bill`, `update_bill` — a bill is
 never a task, and the brain marks one paid only when the owner says so — and for days off `add_day_off` (a day or a run; skips weekends
 and days already off; lists work tasks sitting on them so the brain moves them) and `remove_day_off` (PTO only; company holidays stay).
-A day off is never a task either. Every read skips `deleted_at` rows. Model from the
-`AP_MODEL` secret (default `claude-sonnet-4-5`). Anthropic key in Supabase Edge Function secrets only.
+A day off is never a task either. Every read skips `deleted_at` rows. Anthropic key in Supabase Edge Function secrets only.
+
+**Brain v6 (Dec 10, 2026).** Why: a long request once came back cut off (`max_tokens` 1500), nothing was written, and the panel
+still said "Done." What changed:
+- The reply the panel shows is built from **the rows really written** (`finish()` returns `{reply, memo, actions, batch_id, changed,
+  model, ms}`); there is no "Done." fallback. The app prints a receipt line under every answer: `✓ N changes made` or `○ No changes made`.
+- A reply that hits `max_tokens` is asked again once with more room (8 000 → 32 000). Nothing from a cut-off reply is run.
+- Speed: thinking off and low effort for filing (a ladder steps down to the API defaults, then to the fallback model, on a 400 / 404),
+  the system prompt is static and cached, today's picture (jobs, open tasks, To-do list, day loads, alert pause) rides in the user turn
+  so the model rarely needs a read call, and a reply made only of successful writes returns without a second model trip.
+- New: no day said → the task goes to the To-do list (`scheduled_date` NULL); `start_time` ("HH:MM", Pacific, DST-safe) on
+  `add_task` / `update_task`; `pause_alerts` / `resume_alerts` (`fm_prefs` key `alerts_pause`); `add_job`; a move resets the slip count;
+  `list_bills` lists autopay bills whose date passed as "auto-charged, not confirmed", apart from past due.
+- Model: `AP_MODEL` secret, default `claude-sonnet-5-5`, fallback `claude-sonnet-4-5`.
+- **Deploying:** the function Supabase holds is a three-line stub that imports this file from GitHub **at a pinned commit**
+  (`https://raw.githubusercontent.com/<owner>/<repo>/<commit sha>/supabase/functions/ap-brain/index.ts`). To ship a change: commit,
+  push, redeploy the stub with the new sha, then call it without a login — `401 {"error":"unauthorized"}` means it booted and the
+  import resolved. To roll back, point the stub at the older sha.
+- Check before a deploy: `deno check` on the file, and the stub-driven run (model and database both faked) that covers one trip for
+  clean filing, the cut-off retry, the honest receipt, the fallbacks and Pacific time across DST.
 
 ## Quick-add grammar
 `!!` or "urgent" · `!` or "high" · "low" · `#home` / `#work` · `@<job prefix>` ·
@@ -178,7 +197,7 @@ Needs `pip install playwright` and a Chrome binary (`CHROME=/path/to/chrome`).
 | `run_tests.py` | the main harness: load, month scroll, Done / Trash / Undo, Done log, quick add, moves across weekends and PTO, carry forward, Add panel, ? popover, edit form, drag, views, phone, bills, clock views, meetings, Day view (screenshots in `test/shots/`) |
 | `scroll_test.py` | live channel never loops · a redraw keeps the scroll place (inside and far outside the ±12-month window) · version stamps agree · no merge markers |
 | `panel_test.py` | the side panel: a task opens where it sits, SELECTED / OPEN tabs, scroll place kept, pinned title bar, bills, Done log, week list, phone · redraw only on change · hidden-window loading · midnight roll-over |
-| `misc_test.py` | quick-add word rules, Inbox, card buttons, Empty trash, Assistant (send / error + Retry / queue / Undo last), voice (stubbed SpeechRecognition), navigation, accounts + bill edit, failures (load / save / offline / new version), typing guard, drag onto a day off, phone |
+| `misc_test.py` | quick-add word rules, To-do list, slip rule, big work view, alert pause + one-card nags + nag hours, the light check, autopay bills, card buttons, Empty trash, Assistant (send / error + Retry / queue / Undo last), voice (stubbed SpeechRecognition), navigation, accounts + bill edit, failures (load / save / offline / new version), typing guard, drag onto a day off, phone |
 | `daysoff_test.py` | days off draw however far out they are |
 | `alerts_test.py` | sticky alerts |
 
@@ -191,6 +210,22 @@ makes the next read or write fail, `.reads` counts loads. `window.AP` exposes `d
 - `alertPulse()` runs every 15 s: an uncleared alert chimes again every 2 min (Web Audio chime; if the browser has not unlocked audio, the pop-up is re-shown with `renotify` so the OS makes the sound); a snoozed alert comes back when `until` passes.
 - sw.js: a pop-up button posts `{type:"ap-alert", do:"snooze", tag, min}` to the window; closing the pop-up posts `do:"clear"`; clicking its body focuses AP, where the card is still waiting.
 - Alerts only run while an AP window is open (minimized is fine). Test: `python3 test/alerts_test.py` (builds its own seed).
+
+## Alerts, bills and the light check (v62, Dec 10 2026)
+- **Pause.** The Alerts button (when on) and the bar on top of the alert stack offer Pause 1 hour · until 4:00 · rest of today, and
+  ✓ Clear all. The pause is `fm_prefs` key `alerts_pause` = `{until}` so every window and the Assistant ("no alerts until 2") share it.
+  Meetings and timed tasks still ring through a pause; drop-deads, bills and nags wait and speak once when it ends.
+- **Fewer cards.** Everything due to speak in the same minute is one card per kind: one for bills (tag `bills`), one for nags
+  (tag `nags`, "N things still open"). It was one card per bill and per task.
+- **Nag hours.** Work items nag 7 a.m. – 4 p.m. on a work day. Home items nag at lunch and 4 – 9 p.m. on a work day, 9 – 9 on a day off.
+- **Autopay bills.** A bill with `autopay` = true whose date has passed and has no payment row is `auto`, not `late`: dashed olive chip
+  with an `AUTO?` tag, its own panel card "Auto-charged · confirm" (`autoOpen()`, 45 days back), `N AUTO?` stamp on the day. It is left
+  out of `pastDue()`, so no LATE badge, no past-due alert, no nag. It is still not paid until the owner hits Paid ✓ — nothing marks a
+  bill paid by itself. The coming-due alert for an autopay bill reads "Autopay <day>" (make sure the money is there), not "Bill due".
+- **Light check.** The 30-second timer and a window focus first call `rpc("fm_stamp")` — one small SQL function (security invoker, so
+  RLS applies) that returns row counts + newest `updated_at` per table. Tables are pulled only when the stamp moved. An idle window
+  went from 7 requests every 30 s to 1. No function on the server = the full pull, as before. `fm_prefs` got an `updated_at` touch trigger.
+- **Assistant receipt** — see Brain v6.
 
 ## Clock views (v54)
 - **Week** is an hour grid (6a–8p, opens on 7a, 56 px/h) with three ways to work it, picked with the `#wk-modes` buttons in the
@@ -265,5 +300,5 @@ makes the next read or write fail, `.reads` counts loads. `window.AP` exposes `d
 1. Calendar, panel, quick add + mic, Add task, brain, undo — done
 2. Scheduled runs (morning, end of day) — done
 3. Meetings on the calendar (Outlook feed direct, every 15 min) — done · days off — done
-4. Look v2 — done. Done/Trash/Undo + Done log — done (v46). Bills in AP, old bill calendar retired — done (v49). Days off by voice — done (v51). Day-off look — done (v53: gold square + round seal in month, week, date picker and phone views; past days keep the olive X; ap-brain source wording updated, not yet redeployed, so the deployed brain still says "hatched"). Refresh button — done (v52: top bar, reloads every table, reconnects the live channel, compares the server version with the one on screen and reloads if newer; stamp shows the last pull time). Clock views — done (v54: week hour grid with Tray / Task list / Auto-fit, day grid + list, task times, meeting Remove + Hidden meetings). Sticky alerts — done (v55: stay until Clear or Snooze 5 / 15 / 30, chime every 2 min). Days off with no end date — done (v56). Reconnect loop + scroll place — fixed (v57). Scroll bars redrawn — done (v58). Side panel opens tasks in place, redraw only on change, quick-add word rules, seed-free test suites — done (v59). Still to do: the Assistant setting a time by voice (ap-brain `start_time`); dated tasks → Google Calendar alerts; Jobs tab with timeline bars; Gmail asks → unscheduled; hourly nudge; background tint options
+4. Look v2 — done. Done/Trash/Undo + Done log — done (v46). Bills in AP, old bill calendar retired — done (v49). Days off by voice — done (v51). Day-off look — done (v53: gold square + round seal in month, week, date picker and phone views; past days keep the olive X; ap-brain source wording updated, not yet redeployed, so the deployed brain still says "hatched"). Refresh button — done (v52: top bar, reloads every table, reconnects the live channel, compares the server version with the one on screen and reloads if newer; stamp shows the last pull time). Clock views — done (v54: week hour grid with Tray / Task list / Auto-fit, day grid + list, task times, meeting Remove + Hidden meetings). Sticky alerts — done (v55: stay until Clear or Snooze 5 / 15 / 30, chime every 2 min). Days off with no end date — done (v56). Reconnect loop + scroll place — fixed (v57). Scroll bars redrawn — done (v58). Side panel opens tasks in place, redraw only on change, quick-add word rules, seed-free test suites — done (v59). To-do list, slip rule, big work view — done (v61). Alert pause, one card per kind, autopay bills, light check, Assistant receipt, brain v6 (times by voice included) — done (v62). Still to do: web push to the phone when no AP window is open; repeating tasks; a single menu for the top bar; dated tasks → Google Calendar alerts; Jobs tab with timeline bars; Gmail asks → unscheduled; hourly nudge; background tint options
 5. Phone-first polish

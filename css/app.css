@@ -1001,3 +1001,21 @@ body.mini-only #mini-root { display: block; }
 .bigbox.k-status .bigbody > .sec:first-child > .lab { display: none; }
 .bigbox.k-status .bigbody > .sec:first-child { padding-top: 8px; }
 .bigbody .todo .tb .btn { padding: 6px 9px; }
+
+/* ---------- v62: alert pause bar · Assistant receipt ---------- */
+#alerts-btn.paused { border: 1.5px dashed var(--rule); background: var(--olive); color: var(--ink); font-weight: 700; }
+.apal-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; background: #fff; border: 1.5px solid var(--rule); border-radius: 8px; padding: 6px 8px; box-shadow: 3px 3px 0 rgba(0,0,0,.25); }
+.apal-bar.paused { border-style: dashed; background: var(--olive); }
+.apal-barl { font: 700 12px/1 var(--cond); letter-spacing: 1.2px; text-transform: uppercase; margin-right: 2px; }
+.apal-bar .apal-clearall { margin-left: auto; }
+.pop.alertpop .r { margin-top: 6px; }
+.rcpt { margin-top: 6px; font-size: 12px; font-weight: 700; color: #3c5a1e; border-top: 1px dotted #999; padding-top: 5px; }
+.rcpt.none { color: var(--ink-2); font-weight: 600; border-top-style: dashed; }
+.pop.alertpop { z-index: 95; }
+/* v62: autopay bill, date passed, not confirmed — dashed olive + AUTO? tag (never the red of a late bill) */
+.bchip.st-auto { border: 1.5px dashed var(--olive-dash); }
+.bchip.st-auto .tag { background: var(--olive); color: var(--ink); border-color: var(--rule); }
+.brow.st-auto .tt small { font-weight: 700; color: var(--ink-2); }
+.item.bill.st-auto { border-style: dashed; border-left-style: solid; border-left-color: var(--olive-dash); }
+.sec.autoc .lab { background: #fff; border-bottom: 1.5px dashed var(--olive-dash); }
+.hl.bauto { border: 1.5px dashed var(--olive-dash); box-shadow: none; }

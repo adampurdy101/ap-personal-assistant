@@ -114,6 +114,57 @@ def main():
         t.eq(errors, [], f"no page errors: {errors}")
         page.context.close()
 
+        # ---------- B3. v62: alert pause · one nag card · home nags wait for lunch · the light 30 s check ----------
+        t.name = "v62"
+        ALERTS_ON = ("Object.defineProperty(Notification, 'permission', { get: () => 'granted' }); window.__POPS = []; "
+                     "(() => { const P = ServiceWorkerRegistration.prototype; P.showNotification = function (t, o) { window.__POPS.push({ t, o }); return Promise.resolve(); }; P.getNotifications = () => Promise.resolve([]); })();")
+        w = world()
+        w["tasks"] += [task(911, "Nag one", "2026-11-17", nag_hours=2), task(912, "Nag two", "2026-11-17", nag_hours=2), task(913, "Nag three", "2026-11-17", nag_hours=2, priority="high"),
+                       task(914, "Home errand after work", "2026-11-17", bucket="home", nag_hours=2)]
+        page, errors = site.open(w, now=NOW, storage={"fm.alerts": "on"}, init=ALERTS_ON)
+        page.clock.run_for(6000); page.wait_for_timeout(400)
+        titles = lambda: page.locator("#alert-stack .apal-card:not(.apal-zz) .apal-title").all_inner_texts()
+        t.ok("3 things still open" in titles(), f"three work nags due in the same minute are ONE card: {titles()}")
+        t.ok(not any("Home errand" in x for x in titles()), "a home item does not nag at 9 on a work day")
+        nag_cards = len(titles())
+        page.locator("#alert-stack .apal-bar button", has_text="1 hour").click(); page.wait_for_timeout(500)
+        pz = [r for r in page.evaluate("window.__FAKE.tables.fm_prefs") if r["key"] == "alerts_pause"]
+        t.ok(len(pz) == 1 and pz[0]["value"]["until"], f"Pause writes the pause to fm_prefs: {pz}")
+        t.ok("paused" in page.inner_text("#alerts-btn").lower(), f"the Alerts button says paused: {page.inner_text('#alerts-btn')!r}")
+        t.ok(not any("still open" in x for x in titles()), f"paused: the nag card is out of the way: {titles()}")
+        pops = page.evaluate("window.__POPS.length")
+        page.clock.run_for(5 * 60 * 1000); page.wait_for_timeout(300)
+        t.ok(not any("still open" in x for x in page.evaluate("window.__POPS.slice(%d).map(p => p.t)" % pops)), "and nothing nags again while paused")
+        page.clock.run_for(58 * 60 * 1000); page.wait_for_timeout(500)
+        t.ok(any("still open" in x or "Nag" in x for x in titles()) and "paused" not in page.inner_text("#alerts-btn").lower(), f"when the hour is up the alerts come back: {titles()} / {page.inner_text('#alerts-btn')!r}")
+        page.clock.run_for(2 * 3600 * 1000 + 60000); page.wait_for_timeout(500)   # 12:06 — lunch
+        t.ok(any("Home errand" in x for x in titles() + page.evaluate("window.__POPS.map(p => p.t + ' ' + (p.o && p.o.body || ''))")), f"the home item nags at lunch: {titles()}")
+        t.eq(errors, [], f"no page errors: {errors}")
+        page.context.close()
+        # bills: ONE card; autopay bills are not "past due" in it
+        page, errors = site.open(world(), now=NOW, storage={"fm.alerts": "on"}, init=ALERTS_ON)
+        page.clock.run_for(6000); page.wait_for_timeout(400)
+        cards = page.locator("#alert-stack .apal-card:not(.apal-zz)")
+        bill_cards = [c for c in cards.all() if "bill" in c.locator(".apal-title").inner_text().lower()]
+        t.eq(len(bill_cards), 1, f"all bill reminders are one card: {titles()}")
+        txt = bill_cards[0].inner_text() if bill_cards else ""
+        t.ok("past due" in txt and "Mortgage" not in txt and "Internet" not in txt, f"and the autopay bills are not called past due: {txt!r}")
+        t.eq(errors, [], f"no page errors: {errors}")
+        page.context.close()
+        # the 30 s safety check: one small question, a full pull only when something changed
+        page, errors = site.open(world(), now=NOW)
+        page.evaluate("window.__FAKE.stamp = true")
+        page.clock.run_for(35000); page.wait_for_timeout(400)   # first ask sets the baseline (and pulls once)
+        r0, s0 = fake(page, "reads.fm_tasks"), page.evaluate("window.__FAKE.stamps || 0")
+        page.clock.run_for(5 * 60 * 1000); page.wait_for_timeout(400)
+        r1, s1 = fake(page, "reads.fm_tasks"), page.evaluate("window.__FAKE.stamps || 0")
+        t.ok(r1 == r0 and s1 - s0 >= 8, f"five idle minutes: no table pulled ({r0} → {r1}), just the small question asked {s1 - s0} times")
+        page.evaluate("window.__FAKE.tables.fm_tasks.find(r => r.scheduled_date === '2026-11-17' && r.status !== 'done').title = 'Changed on the server'")
+        page.clock.run_for(35000); page.wait_for_timeout(600)
+        t.ok(fake(page, "reads.fm_tasks") == r1 + 1 and "Changed on the server" in page.locator("#cal-body").inner_text() + page.locator("#rail-body").inner_text(), "a change on the server is pulled on the next check and drawn")
+        t.eq(errors, [], f"no page errors: {errors}")
+        page.context.close()
+
         # ---------- B2. third slip → back to the To-do list · big work view ----------
         t.name = "slip"
         w = world()
@@ -337,6 +388,24 @@ def main():
         page.locator("#rail-body .brow", has_text="Test Bank").locator("button", has_text="Delete").click(); page.wait_for_timeout(500)
         t.eq(len([a for a in page.evaluate("window.__FAKE.tables.fm_accounts") if a["bank"] == "Test Bank"]), 0, "and deleted")
         page.locator("#rail-body .close").click(); page.wait_for_timeout(400)
+        # v62 — autopay bills whose date passed are "auto-charged, confirm": never LATE, never in the past-due count
+        auto_rows = page.locator("#rail-body .sec.autoc .brow")
+        names = auto_rows.locator(".tt b").all_inner_texts()
+        t.ok(sorted(names) == ["Internet", "Mortgage"], f"the two autopay bills with a passed date sit under Auto-charged · confirm: {names}")
+        late_names = page.locator("#rail-body .sec.late .brow .tt b").all_inner_texts()
+        t.ok(late_names and "Mortgage" not in late_names and "Internet" not in late_names, f"and are not in Past due: {late_names}")
+        t.ok("AUTO" in auto_rows.first.locator(".tt small").inner_text(), f"the row says AUTO · confirm: {auto_rows.first.locator('.tt small').inner_text()!r}")
+        badge = page.locator('#bucket-seg button[data-bucket="bills"] .bbadge').inner_text()
+        t.eq(badge, f"{len(late_names)} LATE", "the LATE badge counts by-hand bills only")
+        t.eq(page.locator(".mscroll .bchip.st-auto[data-bill='1'][data-due='2026-11-01'] .tag").inner_text(), "AUTO?", "its chip on the calendar says AUTO?, not LATE")
+        t.eq(page.locator(".mscroll .bchip.st-late[data-bill='1']").count(), 0, "no autopay chip is marked LATE")
+        n0 = len(page.evaluate("window.__FAKE.tables.fm_bill_payments"))
+        page.locator("#rail-body .sec.autoc .brow", has_text="Mortgage").locator("button", has_text="Paid").click(); page.wait_for_timeout(700)
+        pays = page.evaluate("window.__FAKE.tables.fm_bill_payments")
+        t.ok(len(pays) == n0 + 1 and pays[-1]["bill_id"] == 1 and pays[-1]["due_date"] == "2026-11-01", "Paid ✓ there confirms it — only his click marks it paid")
+        t.eq(page.locator("#rail-body .sec.autoc .brow .tt b").all_inner_texts(), ["Internet"], "and it leaves the confirm list")
+        page.keyboard.press("Control+z"); page.wait_for_timeout(600)
+        t.eq(len(page.evaluate("window.__FAKE.tables.fm_bill_payments")), n0, "Ctrl+Z takes the confirm back")
         # edit a bill from its in-place card
         rowsel = page.locator("#rail-body .brow[data-at]", has_text="Power").first
         rowsel.click(); page.wait_for_timeout(700)

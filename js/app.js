@@ -14,7 +14,7 @@
 //  Data: Supabase fm_tasks / fm_jobs / fm_meetings / fm_meeting_rules / fm_moves / fm_bills / fm_bill_payments / fm_accounts.
 // ============================================================
 import { db } from "./supabase.js";
-import { B, loadBills, occOn, statusOf, paymentFor, monthStats, pastDue, dueWithin, nextDue, amountOf, markPaid, unmarkPaid, saveBill, removeBill, restoreBill, saveAccount, deleteAccount, acctLabel, money, logoUrl, initials, cleanDomain, daysLate } from "./bills.js";
+import { B, loadBills, occOn, statusOf, paymentFor, monthStats, pastDue, autoOpen, dueWithin, nextDue, amountOf, markPaid, unmarkPaid, saveBill, removeBill, restoreBill, saveAccount, deleteAccount, acctLabel, money, logoUrl, initials, cleanDomain, daysLate } from "./bills.js";
 import { CONFIG } from "./config.js";
 import { initAuth } from "./auth.js";
 
@@ -80,6 +80,7 @@ const state = {
   billEditId: null,                                      // bill being edited (null = new)
   acctDraft: null,                                       // Accounts panel form
   feedToken: null,                                       // Apple Calendar feed token (fm_prefs), loaded on demand
+  prefs: {},                                             // fm_prefs rows the screen depends on: alerts_pause { until }
   big: null,                                             // the big work view: { kind: status | today | meetings | tasks | todo, date } — a panel card blown up mid-screen
 };
 // v59 — open cards. Clicking a task opens it where it sits and NEVER closes another one: a card that closed above
@@ -137,12 +138,13 @@ async function loadOnce() {
   // holiday past it never drew — Adam scrolled to 2027 and saw no days off. A handful of rows a year.
   const offQ = () => db.from("fm_meetings").select(MCOLS).in("source", [...OFF_SOURCES]).gt("day", to).order("start_at");
   const wasBillSig = dataSig(billSnap());   // loadBills writes straight into B — remember what the screen was drawn from
-  let [t, j, m, billsOk, off] = await Promise.all([
+  let [t, j, m, billsOk, off, pf] = await Promise.all([
     db.from("fm_tasks").select("*").order("sort").order("created_at"),
     db.from("fm_jobs").select("*").eq("active", true).order("bucket").order("sort"),
     mtgQ(MCOLS + ",hidden"),
     loadBills(db),
     offQ(),
+    db.from("fm_prefs").select("key,value").in("key", ["alerts_pause"]),
   ]);
   if (m.error) m = await mtgQ(MCOLS);   // older database without the hidden column: still show the meetings
   if (!m.error && !off.error && off.data) m.data = (m.data || []).concat(off.data);   // far-out days off join the list
@@ -154,6 +156,7 @@ async function loadOnce() {
     trash: rows.filter((x) => !!x.deleted_at).sort((a, b) => String(b.deleted_at).localeCompare(String(a.deleted_at))),
     jobs: j.data || [],
     meetings: state.meetings, hiddenMeetings: state.hiddenMeetings,
+    prefs: pf && !pf.error && pf.data ? Object.fromEntries(pf.data.map((r) => [r.key, r.value])) : state.prefs,
   };
   if (!m.error) {
     const all = m.data || [];
@@ -163,9 +166,10 @@ async function loadOnce() {
   // Redraw only when something on screen would change (v59). A redraw rebuilds the whole calendar; doing that
   // for identical data on every check cut into scrolling, dragging and anything else he was in the middle of.
   // When nothing changed the task and meeting rows he is looking at stay the SAME objects, so every button keeps pointing at live data.
-  const now = { tasks: state.tasks, trash: state.trash, jobs: state.jobs, meetings: state.meetings, hiddenMeetings: state.hiddenMeetings };
+  const now = { tasks: state.tasks, trash: state.trash, jobs: state.jobs, meetings: state.meetings, hiddenMeetings: state.hiddenMeetings, prefs: state.prefs };
   const force = loadForce; loadForce = false;
   const same = !force && loadOnce._drawn && timeKey() === loadOnce._key && dataSig(next) === dataSig(now) && dataSig(billSnap()) === wasBillSig;
+  syncStamp();   // what "nothing changed" looks like from here on (v62)
   if (same) {   // tasks and meetings keep their objects; the bill rows are the fresh copies (every bill button looks its bill up by id)
     if (await carryForward()) render(); else tickClock();
     stampRefresh(true);
@@ -362,11 +366,30 @@ function userIsTyping() {
 // added after he minimized AP never rang. It now keeps loading, at a slow pace (at most once a minute; the 30 s
 // check drops to every 5 minutes), and catches up at once when he comes back.
 let bgDue = false;
-async function refresh() {
+// v62: the timer and a window focus first ask the server ONE small question — "has anything changed?" (the fm_stamp
+// function: row counts + newest change per table). Same answer as last time = nothing is pulled, nothing is redrawn.
+// An idle window used to pull every table (7 requests) every 30 seconds. No fm_stamp on the server = the full pull, as before.
+let lastStamp = null;
+async function readStamp() {
+  try {
+    if (typeof db.rpc !== "function") return null;
+    const { data, error } = await db.rpc("fm_stamp");
+    return !error && typeof data === "string" && data ? data : null;
+  } catch (e) { return null; }
+}
+async function syncStamp() { lastStamp = await readStamp(); }
+async function serverChanged() {
+  const now = await readStamp();
+  if (now === null || lastStamp === null) { lastStamp = now; return true; }   // cannot tell → pull
+  const changed = now !== lastStamp; lastStamp = now;
+  return changed;
+}
+async function refresh({ light = false } = {}) {
   if (userIsTyping()) { refreshQueued = true; return; }
   if (document.hidden && Date.now() - lastRefresh < 60000) { bgDue = true; return; }
   refreshQueued = false; bgDue = false;
   lastRefresh = Date.now();
+  if (light && loadOnce._drawn && !loadRun && timeKey() === loadOnce._key && !(await serverChanged())) { stampRefresh(true); tickClock(); return; }
   await loadAll();
 }
 
@@ -396,10 +419,10 @@ function subscribe() {
 }
 
 // belt and braces: catch up when the tab wakes, the network returns, and every 30 s
-document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
-window.addEventListener("focus", () => refresh());
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh({ light: true }); });
+window.addEventListener("focus", () => refresh({ light: true }));
 window.addEventListener("online", () => { subscribe(); refresh(); });
-setInterval(() => { const idle = Date.now() - lastRefresh; if (document.hidden ? (bgDue && idle >= 60000) || idle > 5 * 60000 : idle > 25000) refresh(); }, 30000);
+setInterval(() => { const idle = Date.now() - lastRefresh; if (document.hidden ? (bgDue && idle >= 60000) || idle > 5 * 60000 : idle > 25000) refresh({ light: true }); }, 30000);
 setInterval(() => { if (refreshQueued && !userIsTyping()) refresh(); }, 2000);
 
 // ---------- derived ----------
@@ -610,6 +633,7 @@ function renderTop() {
   const badge = document.querySelector('#bucket-seg button[data-bucket="bills"] .bbadge');
   if (badge) { const n = B.loaded ? pastDue(todayISO()).length : 0; badge.textContent = n ? `${n} LATE` : ""; badge.classList.toggle("hidden", !n); }
   const btn = $("tell-btn"), inp = $("quick-input");
+  syncAlertsBtn();
   if (btn) { btn.classList.toggle("listening", voice.on); const l = btn.querySelector("span"); if (l) l.textContent = voice.on ? "Listening… press to send" : "Assistant"; }
   if (inp) inp.placeholder = voice.on ? "Listening… say it at your pace" : "Type a to-do, press Enter";
   const tdb = $("todo-btn");
@@ -1607,9 +1631,9 @@ async function askBrain(text) {
     if (!res.ok) throw new Error("server said " + res.status);
     const out = await res.json();
     brain.history.push({ role: "user", content: text });
-    if (out.reply) brain.history.push({ role: "assistant", content: out.reply });
+    if (out.reply) brain.history.push({ role: "assistant", content: out.memo || out.reply });   // memo = the reply + the server's receipt of what was really written
     brain.history = brain.history.slice(-10);
-    brain.log.push({ who: "ap", text: out.reply || "(no reply)", actions: out.actions || [], questions: out.questions || null, error: !!out.error });
+    brain.log.push({ who: "ap", text: out.reply || "(no reply)", actions: out.actions || [], questions: out.questions || null, error: !!out.error, changed: typeof out.changed === "number" ? out.changed : null, model: out.model || "", ms: out.ms || 0 });
     if (out.pending) { brain.batch = out.batch_id; brain.questions = out.questions; }
     else {
       brain.batch = null;
@@ -1669,13 +1693,25 @@ function renderBrainPanel(r) {
     b.append(el("div", "who", m.who === "you" ? (m.queued ? "You · waiting for the last reply" : "You") : "Assistant"));
     b.append(el("div", "txt", m.text));
     if (m.retry && !brain.busy) { const rb = el("button", "btn sm", "Retry"); rb.addEventListener("click", () => { const t = m.retry; delete m.retry; askBrain(t); }); b.append(rb); }
+    // v62: the receipt line is counted by the server from the rows it really wrote — a reply that says "done" with
+    // nothing written reads "No changes made" right under it
+    if (m.who !== "you" && m.changed != null && !m.questions) {
+      const n = m.changed, bits = [n ? `✓ ${n} change${n === 1 ? "" : "s"} made` : "○ No changes made to your calendar"];
+      if (m.ms) bits.push(`${(m.ms / 1000).toFixed(1)} s`);
+      if (m.model) bits.push(m.model.replace(/^claude-/, ""));
+      b.append(el("div", "rcpt" + (n ? "" : " none"), bits.join(" · ")));
+    }
     if (m.actions && m.actions.length) {
+      const at = (a) => { if (!a.at) return ""; const [h, mi] = String(a.at).split(":").map(Number); return Number.isFinite(h) ? " at " + fmtMin(h * 60 + (mi || 0)) : ""; };
       const ul = el("ul", "acts");
       m.actions.forEach((a) => {
         let line = "";
-        if (a.kind === "add") line = `Added "${a.title}"${a.to ? " on " + fmtShort(a.to) : " to your To-do list"}`;
+        if (a.kind === "add") line = `Added "${a.title}"${a.to ? " on " + fmtShort(a.to) : " to your To-do list"}${at(a)}`;
         else if (a.kind === "move") line = `Moved "${a.title}" ${a.from ? fmtShort(a.from) : "To-do"} → ${a.to ? fmtShort(a.to) : "To-do"}${a.reason ? ": " + a.reason : ""}`;
-        else if (a.kind === "update") line = `Updated "${a.title}"${a.reason ? ": " + a.reason : ""}`;
+        else if (a.kind === "update") line = `Updated "${a.title}"${at(a)}${a.reason ? ": " + a.reason : ""}`;
+        else if (a.kind === "alerts_pause") line = `Alerts paused until ${at(a.title ? { at: a.title } : {}).replace(" at ", "")} — meetings and set times still ring`;
+        else if (a.kind === "alerts_resume") line = "Alerts are back on";
+        else if (a.kind === "job_add") line = `New job: ${a.title}`;
         else if (a.kind === "complete") line = `Done: "${a.title}"`;
         else if (a.kind === "delete") line = `Removed "${a.title}" (it's in the Trash)`;
         else if (a.kind === "restore") line = `Put back "${a.title}"`;
@@ -2725,6 +2761,8 @@ function drawBig(body, b) {
   if (B.loaded) {
     const late = pastDue(today), soon = dueWithin(today, 7).filter((o) => !late.includes(o));
     if (late.length) { const sec = card(body, `!! Bills past due · ${late.length}`, { sub: `${money(amountOf(late))} — Paid ✓ marks one paid; Undo if you slip`, cls: "late" }); late.forEach((o) => sec.append(billRow(o, { at: "biglate" }))); }
+    const auto = autoOpen(today);
+    if (auto.length) { const sec = card(body, `Auto-charged · confirm · ${auto.length}`, { sub: "these pay themselves — Paid ✓ when you see it went through", cls: "autoc" }); auto.forEach((o) => sec.append(billRow(o, { at: "bigauto" }))); }
     if (soon.length) { const sec = card(body, `Bills due in the next 7 days · ${soon.length}`, { sub: money(amountOf(soon)) }); soon.forEach((o) => sec.append(billRow(o, { at: "bigsoon" }))); }
   }
 }
@@ -2892,7 +2930,45 @@ const alertsOn = () => ("Notification" in window) && Notification.permission ===
 function syncAlertsBtn() {
   const b = $("alerts-btn"); if (!b) return;
   if (!("Notification" in window)) { b.textContent = "Alerts: n/a"; b.disabled = true; return; }
-  b.textContent = alertsOn() ? "Alerts: on" : (Notification.permission === "denied" ? "Alerts: blocked" : "Alerts: off");
+  const pz = alertsOn() ? pausedUntil() : 0;
+  b.textContent = pz ? `Alerts: paused → ${fmtTime(pz)}` : alertsOn() ? "Alerts: on" : (Notification.permission === "denied" ? "Alerts: blocked" : "Alerts: off");
+  b.classList.toggle("paused", !!pz);
+  b.title = pz ? "Pop-ups are paused. Meetings you go to and set times still ring. Click to resume." : alertsOn() ? "Pop-ups for meetings, set times, nags and bills. Click to pause them or turn them off." : "Desktop pop-ups for meetings and nags";
+}
+// ---- pause (v62): quiet the nags, the bill reminders and the drop-dead digest for a while. Meetings he goes to and tasks
+// with a set time still ring — those are appointments. Kept in fm_prefs (alerts_pause) so the Assistant can set it by voice.
+const rings = (tag) => /^(mtg|task|hello)-?/.test(tag || "");
+const pausedUntil = () => { const u = state.prefs?.alerts_pause?.until, t = u ? new Date(u).getTime() : 0; return t > Date.now() ? t : 0; };
+function pauseChoices() {
+  const now = new Date(), four = new Date(now), night = new Date(now); four.setHours(16, 0, 0, 0); night.setHours(23, 59, 0, 0);
+  const out = [["1 hour", now.getTime() + 3600000]];
+  if (four.getTime() - now.getTime() > 20 * 60000) out.push(["until 4:00", four.getTime()]);
+  out.push(["rest of today", night.getTime()]);
+  return out;
+}
+async function setPause(untilMs) {   // 0 = back on
+  const value = { until: untilMs ? new Date(untilMs).toISOString() : null };
+  state.prefs = { ...state.prefs, alerts_pause: value };
+  if (untilMs) liveAlerts.filter((a) => !rings(a.tag)).forEach((a) => osClose(a.tag));
+  else liveAlerts.forEach((a) => { if (!a.until) a.last = 0; });   // what waited comes back on the next pulse
+  syncAlertsBtn(); renderAlerts();
+  const { error } = await db.from("fm_prefs").upsert({ key: "alerts_pause", value }, { onConflict: "user_id,key" });
+  if (error) { toast("Couldn't save the pause: " + error.message); return false; }
+  toast(untilMs ? `Alerts paused until ${fmtTime(untilMs)} — meetings and set times still ring` : "Alerts are back on");
+  if (!untilMs) alertTick();
+  return true;
+}
+function openAlertsPop(anchor) {
+  closeQuickFix();
+  const p = el("div", "pop alertpop"), pz = pausedUntil();
+  p.append(el("div", "ttl", pz ? `Paused until ${fmtTime(pz)}. Meetings and set times still ring.` : "Pause the pop-ups — meetings you go to and set times still ring."));
+  const row = (cls = "r") => { const r = el("div", cls); p.append(r); return r; };
+  const mk = (r, label, fn) => { const b = el("button", "o", label); b.type = "button"; b.addEventListener("click", (e) => { e.stopPropagation(); closeQuickFix(); fn(); }); r.append(b); };
+  const r1 = row();
+  if (pz) mk(r1, "▶ Resume now", () => setPause(0));
+  pauseChoices().forEach(([label, until]) => mk(r1, "Pause " + label, () => setPause(until)));
+  mk(row(), "Turn alerts off", () => { localStorage.setItem("fm.alerts", "off"); syncAlertsBtn(); renderAlerts(); toast("Alerts off — click Alerts to turn them back on"); });
+  document.body.append(p); popEl = p; placePop(p, anchor, 300, 130);
 }
 // ---- sticky alerts (v55): every alert stays up until Adam clears it or snoozes it ----
 // One list drives both places an alert shows: the Windows corner pop-up (requireInteraction, two
@@ -2933,6 +3009,7 @@ async function osClose(tag) {
 }
 function notify(title, body, tag, { sticky = true } = {}) {
   if (!alertsOn()) return;
+  if (pausedUntil() && !rings(tag)) return;
   const a = { tag, title, body, day: todayISO(), at: Date.now(), last: Date.now(), until: 0, sticky };
   if (sticky) { liveAlerts = liveAlerts.filter((x) => x.tag !== tag); liveAlerts.push(a); saveLive(); renderAlerts(); }
   osShow(a, false);
@@ -2949,7 +3026,14 @@ function snoozeAlert(tag, min) {
 }
 function alertPulse() {
   const now = Date.now(); let changed = false;
+  const pz = !!pausedUntil();
+  if (pz !== alertPulse._pz) {   // a pause began or ran out (here, in another window, or by voice): redraw, and let what waited speak up
+    if (alertPulse._pz !== undefined && !pz) liveAlerts.forEach((a) => { if (!a.until) a.last = 0; });
+    alertPulse._pz = pz; syncAlertsBtn(); renderAlerts();
+    if (!pz) alertTick();
+  }
   liveAlerts.forEach((a) => {
+    if (pz && !rings(a.tag)) return;   // paused: it waits quietly
     if (a.until && now >= a.until) { a.until = 0; a.last = now; changed = true; osShow(a, true); }
     else if (!a.until && now - a.last >= CHIME_EVERY) {
       a.last = now; changed = true;
@@ -2961,8 +3045,16 @@ function alertPulse() {
 function renderAlerts() {
   const host = $("alert-stack"); if (!host) return;
   host.innerHTML = "";
-  const up = liveAlerts.filter((a) => !a.until), zz = liveAlerts.filter((a) => a.until);
-  host.classList.toggle("hidden", !liveAlerts.length);
+  const pz = pausedUntil(), show = liveAlerts.filter((a) => !pz || rings(a.tag)), held = liveAlerts.length - show.length;
+  const up = show.filter((a) => !a.until), zz = show.filter((a) => a.until);
+  host.classList.toggle("hidden", !show.length || !alertsOn());
+  if (show.length) {   // one bar on top of the stack: pause everything for a while, or clear the lot
+    const bar = el("div", "apal-bar" + (pz ? " paused" : ""));
+    const mk = (label, fn, cls = "") => { const b = el("button", "btn sm" + (cls ? " " + cls : ""), label); b.type = "button"; b.addEventListener("click", fn); bar.append(b); };
+    if (pz) { bar.append(el("span", "apal-barl", `Paused until ${fmtTime(pz)}${held ? ` · ${held} waiting` : ""}`)); mk("▶ Resume", () => setPause(0)); }
+    else { bar.append(el("span", "apal-barl", "Pause")); pauseChoices().forEach(([label, until]) => mk(label, () => setPause(until))); if (up.length > 1) mk("✓ Clear all", () => { up.slice().forEach((a) => clearAlert(a.tag)); }, "apal-clearall"); }
+    host.append(bar);
+  }
   up.forEach((a) => {
     const c = el("div", "apal-card"); c.dataset.tag = a.tag;
     const head = el("div", "apal-head"); head.append(el("span", "apal-mark", "!! ALERT"), el("span", "apal-when", fmtTime(a.at)));
@@ -2999,31 +3091,52 @@ function alertTick() {
     if (mins <= 5 && mins > 0) once(`t5:${t.id}:${at}`, () => notify("In 5 min — " + t.title, fmtSpan(t, at) + " · " + (SIZE[t.size] || "1 hr"), "task-" + t.id));
     if (mins <= 0 && mins > -3) once(`t0:${t.id}:${at}`, () => notify("Time for — " + t.title, fmtSpan(t, at), "task-" + t.id));
   });
+  if (pausedUntil()) return;   // paused: the rest can wait — nothing is marked as fired, so it speaks up when the pause ends
   const h = new Date().getHours(), mn = new Date().getMinutes();
   // 7:00 — anything with a drop-dead today
   const dd = state.tasks.filter((t) => t.status !== "done" && t.dropdead_date === today);
   if (h >= 7 && dd.length) once("dd:" + today, () => notify(`Drop-dead today: ${dd.length}`, dd.map((t) => "• " + t.title).join("\n"), "dd"));
-  // bills: each one `remind_days` before it is due and on the due day; anything past due every morning — once a day each
+  // bills: each one `remind_days` before it is due and on the due day; anything past due every morning — once a day each.
+  // v62: whatever is due to speak in the same minute is ONE card (was one card per bill plus one for the late ones).
   if (h >= 7 && B.loaded) {
+    const lines = [], soon = [], late = pastDue(today);
+    let top = null;
+    if (late.length) once("bills-late:" + late.length, () => {
+      top = `!! ${late.length} bill${late.length === 1 ? "" : "s"} past due — ${money(amountOf(late))}`;
+      late.slice(0, 5).forEach((o) => lines.push(`!! ${o.bill.name} ${money(o.bill.amount)} — ${daysLate(o.due, today)} d late`));
+      if (late.length > 5) lines.push(`+${late.length - 5} more past due`);
+    });
     dueWithin(today, 7).forEach((o) => {
       const dl = daysBetween(today, o.due);
       if (dl > (o.bill.remind_days ?? 2)) return;
-      const pays = acctLabel(o.bill.account_id);
-      once(`bill:${o.bill.id}:${o.due}`, () => notify(dl === 0 ? `Bill due today — ${o.bill.name} ${money(o.bill.amount)}` : `Bill due ${fmtShort(o.due).split(",")[0]} — ${o.bill.name} ${money(o.bill.amount)}`, (pays ? "pays from " + pays + " · " : "") + "$ Bills → Paid ✓ when it's done", "bill-" + o.bill.id));
+      once(`bill:${o.bill.id}:${o.due}`, () => soon.push([o, dl]));
     });
-    const late = pastDue(today);
-    if (late.length) once("bills-late:" + late.length, () => notify(`!! ${late.length} bill${late.length === 1 ? "" : "s"} past due — ${money(amountOf(late))}`, late.slice(0, 4).map((o) => `• ${o.bill.name} ${money(o.bill.amount)} (${daysLate(o.due, today)} d)`).join("\n"), "bills-late"));
+    const one = soon.length === 1 && !top ? soon[0] : null;
+    const dayWord = (o, dl) => dl === 0 ? "today" : fmtShort(o.due).split(",")[0];
+    soon.forEach(([o, dl]) => { const pays = acctLabel(o.bill.account_id); lines.push(`${o.bill.autopay ? "AUTOPAY " + dayWord(o, dl) : dl === 0 ? "DUE TODAY" : "due " + dayWord(o, dl)} — ${o.bill.name} ${money(o.bill.amount)}${pays ? " · from " + pays : ""}`); });
+    const allAuto = soon.length > 0 && !top && soon.every(([o]) => o.bill.autopay);
+    if (lines.length) notify(
+      one ? `${one[0].bill.autopay ? "Autopay " + dayWord(...one) : "Bill due " + dayWord(...one)} — ${one[0].bill.name} ${money(one[0].bill.amount)}` : (top || `${soon.length} bills coming due`),
+      (one ? (acctLabel(one[0].bill.account_id) ? (one[0].bill.autopay ? "comes out of " : "pays from ") + acctLabel(one[0].bill.account_id) + " · " : "") : lines.join("\n") + "\n")
+        + (allAuto ? "pays itself — just make sure the money is there" : "$ Bills → Paid ✓ when it's done"), "bills");
   }
-  // nags: every nag_hours from 7 a.m. until done, work hours only
-  if (h >= 7 && h < 16) state.tasks.filter((t) => t.status !== "done" && t.nag_hours > 0 && t.scheduled_date && t.scheduled_date <= today).forEach((t) => {
-    const slot = Math.floor((h - 7 + mn / 60) / t.nag_hours);
-    once(`nag:${t.id}:${slot}`, () => notify(PRI[t.priority].mark + " " + t.title, (t.nag_hours === 24 ? "Daily reminder" : `Nag every ${t.nag_hours} h`) + (t.promised_to ? " · promised to " + t.promised_to : ""), "nag-" + t.id));
+  // nags (v62): work items every nag_hours from 7 a.m. to 4 on a work day; home items at lunch and from 4 to 9 (any time 9–9 on a
+  // weekend or day off) — never a home errand ringing through the work day. Everything due in the same minute is ONE card.
+  const workDay = dayCapacity(today) > 0, hr = h + mn / 60, due = [];
+  const slotOf = (t) => t.bucket === "work" ? (workDay && h >= 7 && h < 16 ? "w" + Math.floor((hr - 7) / t.nag_hours) : null)
+    : !workDay ? (h >= 9 && h < 21 ? "o" + Math.floor((hr - 9) / t.nag_hours) : null)
+    : h === 12 ? "l" : h >= 16 && h < 21 ? "e" + Math.floor((hr - 16) / t.nag_hours) : null;
+  state.tasks.filter((t) => t.status !== "done" && t.nag_hours > 0 && t.scheduled_date && t.scheduled_date <= today).forEach((t) => {
+    const slot = slotOf(t); if (slot != null) once(`nag:${t.id}:${slot}`, () => due.push(t));
   });
+  if (due.length === 1) { const t = due[0]; notify(PRI[t.priority].mark + " " + t.title, (t.nag_hours === 24 ? "Daily reminder" : `Nag every ${t.nag_hours} h`) + (t.promised_to ? " · promised to " + t.promised_to : ""), "nags"); }
+  else if (due.length > 1) notify(`${due.length} things still open`, due.slice(0, 6).map((t) => `${PRI[t.priority].mark} ${t.title}`).join("\n") + (due.length > 6 ? `\n+${due.length - 6} more` : ""), "nags");
 }
 function initAlerts() {
   const b = $("alerts-btn"); if (!b) return;
   syncAlertsBtn();
-  b.addEventListener("click", async () => {
+  b.addEventListener("click", async (e) => {
+    e.stopPropagation();
     if (!("Notification" in window)) return;
     if (Notification.permission === "denied") { toast("Blocked in the browser — click the lock icon by the address bar → Notifications → Allow"); return; }
     if (Notification.permission !== "granted") {
@@ -3031,8 +3144,9 @@ function initAlerts() {
       if (r !== "granted") { syncAlertsBtn(); return; }
       localStorage.setItem("fm.alerts", "on"); syncAlertsBtn(); notify("AP alerts are on", "Alerts stay up until you Clear or Snooze them.", "hello", { sticky: false }); return;
     }
-    localStorage.setItem("fm.alerts", alertsOn() ? "off" : "on"); syncAlertsBtn();
-    toast(alertsOn() ? "Alerts on" : "Alerts off");
+    if (alertsOn()) { openAlertsPop(b); return; }   // on: the click offers Pause 1 hour · until 4 · rest of today · Resume · off
+    localStorage.setItem("fm.alerts", "on"); syncAlertsBtn(); renderAlerts();
+    toast("Alerts on");
   });
   setInterval(alertTick, 60 * 1000);
   setTimeout(alertTick, 4000);
@@ -3123,9 +3237,10 @@ function billChip(o) {
   if (st === "paid") c.append(el("span", "ok", "✓"));
   c.append(billLogo(o.bill), el("span", "nm", o.bill.name), el("span", "amt", money(o.bill.amount, false)));
   if (st === "late") c.append(el("span", "tag", "LATE"));
+  else if (st === "auto") c.append(el("span", "tag", "AUTO?"));
   else if (st === "today") c.append(el("span", "tag", "DUE"));
   const pays = acctLabel(o.bill.account_id);
-  c.title = `${o.bill.name} · ${money(o.bill.amount)} · due ${fmtShort(o.due)}` + (st === "paid" ? ` · paid ${whenShort(paymentFor(o.bill, o.due).paid_at)}` : st === "late" ? ` · ${lateWord(o, today)}` : "") + (pays ? ` · pays from ${pays}` : "") + " · click to open";
+  c.title = `${o.bill.name} · ${money(o.bill.amount)} · due ${fmtShort(o.due)}` + (st === "paid" ? ` · paid ${whenShort(paymentFor(o.bill, o.due).paid_at)}` : st === "late" ? ` · ${lateWord(o, today)}` : st === "auto" ? " · autopay — Paid ✓ once you see it went through" : "") + (pays ? ` · pays from ${pays}` : "") + " · click to open";
   c.dataset.bill = o.bill.id; c.dataset.due = o.due;
   c.addEventListener("click", (e) => { e.stopPropagation(); openBillDay(o.due, o.bill.id); });
   return c;
@@ -3157,9 +3272,9 @@ function billDayCell(d, { other = false, max = 4, fit = 0 } = {}) {
   occ.slice(0, show).forEach((o) => cell.append(billChip(o)));
   if (occ.length > show) { const m = el("div", "more", `+${occ.length - show} more`); m.title = occ.slice(show).map((o) => `${o.bill.name} ${money(o.bill.amount, false)}`).join("\n"); cell.append(m); }
   if (!isToday && dISO < today && occ.length) {
-    const nLate = occ.filter((o) => statusOf(o.bill, o.due, today) === "late").length;
-    const st = el("span", "stamp" + (nLate ? " open" : ""), nLate ? `${nLate} LATE` : "PAID");
-    st.title = nLate ? `${nLate} bill${nLate === 1 ? "" : "s"} on this day not marked paid` : "Everything due this day is marked paid";
+    const nLate = occ.filter((o) => statusOf(o.bill, o.due, today) === "late").length, nAuto = occ.filter((o) => statusOf(o.bill, o.due, today) === "auto").length;
+    const st = el("span", "stamp" + (nLate ? " open" : ""), nLate ? `${nLate} LATE` : nAuto ? `${nAuto} AUTO?` : "PAID");
+    st.title = nLate ? `${nLate} bill${nLate === 1 ? "" : "s"} on this day not marked paid` : nAuto ? `${nAuto} autopay bill${nAuto === 1 ? "" : "s"} on this day — Paid ✓ once you see it went through` : "Everything due this day is marked paid";
     cell.append(st);
   }
   cell.addEventListener("click", () => openBillDay(dISO));
@@ -3198,9 +3313,10 @@ function billRow(o, { when = true, at = null } = {}) {
   const bits = [];
   if (when) bits.push(fromISO(o.due).toLocaleDateString("en-US", { month: "short", day: "numeric" }));
   if (st === "late") bits.push(lateWord(o, today));
+  else if (st === "auto") bits.push("AUTO · confirm");
   else if (st === "today") bits.push("DUE TODAY");
   else if (st === "paid") bits.push("paid " + whenShort(paymentFor(o.bill, o.due).paid_at));
-  if (o.bill.autopay && st !== "paid") bits.push("autopay");
+  if (o.bill.autopay && st !== "paid" && st !== "auto") bits.push("autopay");
   const al = acctLabel(o.bill.account_id); if (al && st !== "paid") bits.push(al);
   tt.append(el("small", "", bits.join(" · ")));
   row.append(tt, el("span", "amt", money(o.bill.amount)));
@@ -3236,6 +3352,9 @@ function renderBillsPanel(r) {
   bq.append(strip); sT.append(bq);
   // 2. PAST DUE — always first, always loud
   if (late.length) { const sL = card(r, "!! Past due", { sub: `${money(amountOf(late))} · not marked paid`, cls: "late" }); late.forEach((o) => sL.append(billRow(o, { at: "late" }))); }
+  // 2b. AUTO-CHARGED, NOT CONFIRMED (v62) — autopay bills whose date passed: a quiet list, never an alarm
+  const auto = autoOpen(today);
+  if (auto.length) { const sA = card(r, "Auto-charged · confirm", { sub: `${money(amountOf(auto))} · these pay themselves — Paid ✓ when you see it went through`, cls: "autoc" }); auto.forEach((o) => sA.append(billRow(o, { at: "auto" }))); }
   // 3. DUE IN THE NEXT 7 DAYS
   const sW = card(r, "Due in the next 7 days", { sub: week.length ? money(amountOf(week)) : "" });
   if (!week.length) sW.append(el("div", "empty", "Nothing due in the next 7 days."));
@@ -3262,7 +3381,7 @@ function renderAccountsCard(r, y, m) {
   if (!B.accounts.length && !B.bills.some((b) => b.account_id)) return;
   const sA = card(r, "Accounts", { sub: "what each one pays this month" });
   const occ = monthStats(y, m, todayISO());
-  const all = [...occ.late, ...occ.soon, ...occ.open, ...occ.paidList];
+  const all = [...occ.late, ...occ.auto, ...occ.soon, ...occ.open, ...occ.paidList];
   const rowFor = (label, list, cls = "") => {
     const row = el("div", "acct" + (cls ? " " + cls : ""));
     const left = list.filter((o) => !paymentFor(o.bill, o.due)).reduce((a, o) => a + o.bill.amount, 0);
@@ -3284,7 +3403,7 @@ function billCard(o, { picked = false, shut = null } = {}) {
   if (shut) { head.title = "Click to close it"; head.addEventListener("click", shut); }
   head.append(billLogo(b, "logo big"), el("span", "title", b.name), el("span", "bamt", money(b.amount)));
   const pill = el("span", "status-pill " + (st === "late" ? "overdue" : st === "paid" ? "done" : st === "today" || st === "soon" ? "warn" : ""),
-    st === "paid" ? "✓ Paid" : st === "late" ? `!! ${lateWord(o, today)}` : st === "today" ? "DUE TODAY" : `Due ${fmtShort(o.due).replace(",", "")}`);
+    st === "paid" ? "✓ Paid" : st === "late" ? `!! ${lateWord(o, today)}` : st === "auto" ? "AUTO · not confirmed" : st === "today" ? "DUE TODAY" : `Due ${fmtShort(o.due).replace(",", "")}`);
   head.append(pill);
   if (shut) head.append(el("span", "caret", "▴"));
   c.append(head);
@@ -3347,12 +3466,14 @@ function openBillPeek(anchor) {
   const peekRow = (o) => {
     const st = statusOf(o.bill, o.due, today);
     const row = el("div", "pr st-" + st);
-    row.append(billLogo(o.bill), el("span", "nm", o.bill.name), el("span", "wh", st === "late" ? lateWord(o, today) : st === "today" ? "DUE TODAY" : fmtShort(o.due).split(",")[0]), el("span", "amt", money(o.bill.amount, false)));
+    row.append(billLogo(o.bill), el("span", "nm", o.bill.name), el("span", "wh", st === "late" ? lateWord(o, today) : st === "auto" ? "AUTO " + fmtShort(o.due).split(",")[0] : st === "today" ? "DUE TODAY" : fmtShort(o.due).split(",")[0]), el("span", "amt", money(o.bill.amount, false)));
     const b = el("button", "btn sm pay", "Paid ✓"); b.addEventListener("click", (e) => { e.stopPropagation(); doPay(o); closeBillPeek(); }); row.append(b);
     row.addEventListener("click", () => { closeBillPeek(); setBucket("bills"); openBillDay(o.due, o.bill.id); });
     return row;
   };
   if (late.length) { p.append(el("div", "ph late", `!! PAST DUE · ${money(amountOf(late))}`)); late.slice(0, 4).forEach((o) => p.append(peekRow(o))); if (late.length > 4) p.append(el("div", "hint", `+${late.length - 4} more past due`)); }
+  const auto = autoOpen(today);
+  if (auto.length) { p.append(el("div", "ph", `AUTO-CHARGED · CONFIRM · ${money(amountOf(auto))}`)); auto.slice(0, 3).forEach((o) => p.append(peekRow(o))); if (auto.length > 3) p.append(el("div", "hint", `+${auto.length - 3} more to confirm`)); }
   p.append(el("div", "ph", `DUE IN 7 DAYS · ${money(amountOf(week))}`));
   if (!week.length) p.append(el("div", "empty", "Nothing due this week."));
   week.slice(0, 6).forEach((o) => p.append(peekRow(o)));
@@ -3414,7 +3535,7 @@ function renderAddBillPanel(r) {
   B.accounts.forEach((a) => opt(pf, acctLabel(a.id, { full: true }), k.account_id === a.id, () => { k.account_id = a.id; }));
   const addA = el("button", "o dash", "+ account"); addA.type = "button"; addA.addEventListener("click", () => openPanel("accounts")); pf.append(addA);
   sF.append(pf);
-  const ap = el("label", "bf check"); const cb = el("input"); cb.type = "checkbox"; cb.checked = !!k.autopay; cb.addEventListener("change", () => { k.autopay = cb.checked; }); ap.append(cb, el("span", "", " Autopay — it pays itself; you just confirm it went through")); sF.append(ap);
+  const ap = el("label", "bf check"); const cb = el("input"); cb.type = "checkbox"; cb.checked = !!k.autopay; cb.addEventListener("change", () => { k.autopay = cb.checked; }); ap.append(cb, el("span", "", " Autopay — it pays itself. AP won't call it late or nag; it waits under \"Auto-charged · confirm\" until you hit Paid ✓")); sF.append(ap);
   // REMIND
   const sM = card(r, "Remind me", { sub: "a pop-up before it's due (Alerts: on, top right)" });
   const rm = el("div", "picks");

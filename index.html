@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..900&family=Roboto+Condensed:wght@400;700&display=swap">
-  <link rel="stylesheet" href="css/app.css?v=61">
+  <link rel="stylesheet" href="css/app.css?v=62">
 </head>
 <body>
 
@@ -62,7 +62,7 @@
       <button id="alerts-btn" class="btn ghost sm" title="Desktop pop-ups for meetings and nags">Alerts: off</button>
       <button id="install-btn" class="btn sm hidden" title="Run it in its own window">⬇ Install app</button>
       <button id="logout-btn" class="btn ghost sm" title="Sign out">Sign out</button>
-      <span class="ver" title="App version — tell Claude this number if the look seems stale">v61</span>
+      <span class="ver" title="App version — tell Claude this number if the look seems stale">v62</span>
     </header>
 
     <main class="layout" id="layout">
@@ -81,6 +81,7 @@
           <button id="balance-btn" class="btn" title="Apply the scheduling rules to this week: move overflow with reasons, keep promises and drop-deads. Undo in the Status card or Ctrl+Z.">⇄ Balance week</button>
           <span class="legend bills-legend" aria-label="Bills legend">
             <span class="hl blate">!! LATE · past due</span>
+            <span class="hl bauto" title="An autopay bill whose date has passed. It pays itself, so it is not late. Hit Paid ✓ once you see it went through.">AUTO? · autopay, confirm</span>
             <span class="hl bdue">DUE today</span>
             <span class="hl bpaid">✓ paid</span>
             <span class="hl">$ = day total</span>
@@ -117,6 +118,6 @@
     <div id="toast" class="toast hidden"></div>
   </div>
 
-  <script type="module" src="js/app.js?v=61"></script>
+  <script type="module" src="js/app.js?v=62"></script>
 </body>
 </html>
